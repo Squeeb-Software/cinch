@@ -22,7 +22,7 @@ jobs:
             git ca-certificates python3 pyflakes3 shellcheck lintian fakeroot xz-utils \
             appstream desktop-file-utils >/dev/null
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Python
         run: |
@@ -43,7 +43,7 @@ jobs:
       - name: Lintian
         run: lintian --fail-on error,warning --tag-display-limit 0 dist/*.deb
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cinch-deb
           path: dist/*.deb
