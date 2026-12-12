@@ -1,0 +1,27 @@
+Package: cinch
+Architecture: all
+Version: 1.0.0
+Priority: optional
+Section: video
+Maintainer: Libre Life <364239721+librelifecode@users.noreply.github.com>
+Installed-Size: 192
+Depends: python3 (>= 3.9), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-pango-1.0, ffmpeg
+Suggests: nvidia-driver
+Filename: pool/main/c/cinch/cinch_1.0.0_all.deb
+Size: 23668
+MD5sum: af1b786af8d77c2f1c361d0e8d730b5b
+SHA1: d7f6ce235c97040e6c79e8a184da04e3301dce2d
+SHA256: d67ac1fa5bd5ead36bd8b262993c2bd6b5893eb08c06ee50d7026f30bcae3040
+SHA512: 7def65831506968f31c99a9494d4b1504b00ba89801da05cd6b5682b3814c8f76f192927394ebdcd13e93cb8843cab46dc7d76a163908528960ab4c8272d4077
+Homepage: https://github.com/librelifecode/cinch
+Description: drag-and-drop batch video encoder
+ Cinch batch-encodes videos with ffmpeg. Drop files or folders on the
+ window, pick a preset, and it works through the queue.
+ .
+ H.264, HEVC and AV1 are encoded on an NVIDIA GPU (NVENC) when one is
+ available; AV1 and VP9 can also be encoded on the CPU (SVT-AV1, libvpx).
+ Output to MP4, MKV, WebM or MOV, keeping audio and subtitle tracks.
+ .
+ Installing this package adds the Cinch apt repository so that updates
+ arrive through the normal system updates.
+
