@@ -27,7 +27,7 @@ jobs:
           apt-get install -y -qq --no-install-recommends \
             git ca-certificates gh gnupg lintian fakeroot xz-utils apt-utils dpkg-dev >/dev/null
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -85,7 +85,7 @@ jobs:
           gpg --list-secret-keys "$SIGNING_KEY"
 
       - name: Check out apt repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: gh-pages
           path: site

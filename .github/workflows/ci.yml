@@ -22,7 +22,7 @@ jobs:
             git ca-certificates python3 pyflakes3 shellcheck lintian fakeroot xz-utils \
             appstream desktop-file-utils >/dev/null
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Python
         run: |
