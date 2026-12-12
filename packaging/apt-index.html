@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cinch apt repository</title>
+<meta name="description" content="Debian/Ubuntu apt repository for Cinch, the drag-and-drop batch video encoder.">
+<link rel="icon" href="https://raw.githubusercontent.com/librelifecode/cinch/main/packaging/cinch.svg">
+<style>
+  :root { --fg:#1d2021; --muted:#5f6368; --bg:#fbfbf8; --card:#fff; --line:#e3e3dc; --accent:#4a9a1e; --code:#f3f4ee; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#e8e8e3; --muted:#a3a59c; --bg:#151714; --card:#1d201c; --line:#30342e; --accent:#7ac943; --code:#252923; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.6 system-ui, -apple-system, "Segoe UI", Ubuntu, Cantarell, sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 56px 24px 72px; }
+  header { display:flex; align-items:center; gap:18px; margin-bottom: 28px; }
+  header img { width:64px; height:64px; }
+  h1 { font-size: 2rem; margin:0; letter-spacing:-0.01em; }
+  header p { margin: 2px 0 0; color: var(--muted); }
+  h2 { font-size: 1.15rem; margin: 36px 0 10px; }
+  p { margin: 0 0 12px; }
+  a { color: var(--accent); }
+  pre { background: var(--code); border:1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x:auto; font: 13.5px/1.55 ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace; }
+  code { font-family: ui-monospace, "DejaVu Sans Mono", monospace; font-size: .92em; }
+  .card { background: var(--card); border:1px solid var(--line); border-radius: 12px; padding: 4px 22px 14px; }
+  .meta { color: var(--muted); font-size: .9rem; }
+  footer { margin-top: 48px; color: var(--muted); font-size: .9rem; border-top:1px solid var(--line); padding-top: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="https://raw.githubusercontent.com/librelifecode/cinch/main/packaging/cinch.svg" alt="">
+    <div>
+      <h1>Cinch apt repository</h1>
+      <p>Drag-and-drop batch video encoder for Linux. Latest version: <strong>@VERSION@</strong></p>
+    </div>
+  </header>
+
+  <div class="card">
+    <h2>Install on Debian, Ubuntu, Mint, Pop!_OS…</h2>
+    <p>Add the repository and install. Cinch is then updated with your normal system updates.</p>
+<pre>sudo curl -fsSLo /usr/share/keyrings/cinch-archive-keyring.gpg \
+  https://librelifecode.github.io/cinch/cinch-archive-keyring.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/cinch.sources \
+  https://librelifecode.github.io/cinch/cinch.sources
+sudo apt update
+sudo apt install cinch</pre>
+
+    <h2>Or install the .deb directly</h2>
+    <p>Download <a href="@LATEST@">the latest .deb</a> and install it with
+    <code>sudo apt install ./cinch_*_all.deb</code>. The package adds this repository by itself,
+    so you still get updates.</p>
+  </div>
+
+  <h2>Signing key</h2>
+  <p class="meta">Packages are signed with the key
+  <code>9C1C E97F 0195 2954 142E F0A4 52DD 0752 6C15 7EAE</code>
+  (<a href="cinch-archive-keyring.asc">ASCII</a>, <a href="cinch-archive-keyring.gpg">binary</a>).</p>
+
+  <h2>Uninstall</h2>
+<pre>sudo apt purge cinch
+sudo rm -f /usr/share/keyrings/cinch-archive-keyring.gpg</pre>
+
+  <footer>
+    <a href="https://github.com/librelifecode/cinch">Source code</a> ·
+    <a href="https://github.com/librelifecode/cinch/releases">Releases</a> ·
+    <a href="https://github.com/librelifecode/cinch/issues">Report a bug</a> ·
+    GPL-3.0-or-later
+  </footer>
+</main>
+</body>
+</html>

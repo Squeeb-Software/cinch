@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+# Never let two releases rewrite the apt repository at the same time.
+concurrency:
+  group: apt-repository
+  cancel-in-progress: false
+
+env:
+  SIGNING_KEY: 9C1CE97F01952954142EF0A452DD07526C157EAE
+
+jobs:
+  release:
+    name: Build, release and publish to apt
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            git ca-certificates gh gnupg lintian fakeroot xz-utils apt-utils dpkg-dev >/dev/null
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check version
+        id: version
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          grep -qx "__version__ = \"$V\"" cinch.py || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match __version__ in cinch.py"; exit 1; }
+          grep -q "^## \[$V\]" CHANGELOG.md || {
+            echo "::error::CHANGELOG.md has no section for $V"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Build .deb
+        run: ./build-deb.sh
+
+      - name: Lintian
+        run: lintian --fail-on error,warning --tag-display-limit 0 dist/*.deb
+
+      - name: Release notes and checksums
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          awk -v v="$V" '/^## \[/ { p = (index($0, "[" v "]") > 0); next } /^\[.*\]: / { next } p' \
+            CHANGELOG.md > notes.md
+          cat >> notes.md <<NOTES
+
+          ## Install
+
+          **apt repository (recommended, gets automatic updates):** see the [install instructions](https://github.com/librelifecode/cinch#install).
+
+          **Direct download:** \`sudo apt install ./cinch_${V}_all.deb\`. The package adds the apt repository too.
+          NOTES
+          (cd dist && sha256sum ./*.deb | sed 's| \./| |' > SHA256SUMS)
+          cat notes.md dist/SHA256SUMS
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          V="${{ steps.version.outputs.version }}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS \
+              --title "Cinch $V" --notes-file notes.md --verify-tag --latest
+          fi
+
+      - name: Import signing key
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          test -n "$APT_SIGNING_KEY" || { echo "::error::APT_SIGNING_KEY secret is not set"; exit 1; }
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+          gpg --list-secret-keys "$SIGNING_KEY"
+
+      - name: Check out apt repository
+        uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: site
+
+      - name: Update and sign apt repository
+        run: scripts/update-apt-repo.sh site dist/*.deb
+
+      - name: Publish apt repository
+        working-directory: site
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/site"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Publish cinch ${{ steps.version.outputs.version }}"
+          git push origin gh-pages

@@ -1,0 +1,38 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Cinch version
+      description: Output of `cinch --version`
+      placeholder: Cinch 1.0.0
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution
+      placeholder: Debian 13, Ubuntu 24.04, ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: ffmpeg and GPU
+      description: Output of `ffmpeg -version | head -1` and, for GPU problems, `nvidia-smi`
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Terminal output
+      description: Start Cinch from a terminal with `cinch` and paste anything it prints
+      render: text

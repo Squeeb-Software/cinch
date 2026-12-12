@@ -1,0 +1,41 @@
+.TH CINCH 1 "December 2026" "Cinch 1.0.0" "User Commands"
+.SH NAME
+cinch \- drag-and-drop batch video encoder
+.SH SYNOPSIS
+.B cinch
+[\fIOPTION\fR] [\fIFILE\fR|\fIFOLDER\fR]...
+.SH DESCRIPTION
+.B Cinch
+is a graphical front end to
+.BR ffmpeg (1)
+that encodes a queue of videos with one preset.
+Drop files or folders on the window, choose a preset, and press Start.
+.PP
+H.264, HEVC and AV1 are encoded on an NVIDIA GPU (NVENC) when one is
+available; AV1 and VP9 can also be encoded on the CPU (SVT-AV1, libvpx).
+Output can be MP4, MKV, WebM or MOV, and audio and subtitle tracks are kept.
+.PP
+Any files or folders given on the command line are added to the queue.
+Folders are searched for video files.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show a short help text and exit.
+.TP
+.BR \-V ", " \-\-version
+Show the version and exit.
+.SH FILES
+.TP
+.I ~/.config/cinch/settings.json
+Settings and saved presets.
+.TP
+.I /etc/apt/sources.list.d/cinch.sources
+The apt repository the package is updated from.
+.SH SEE ALSO
+.BR ffmpeg (1),
+.BR ffprobe (1),
+.BR nvidia-smi (1)
+.PP
+https://github.com/librelifecode/cinch
+.SH LICENSE
+GPL-3.0-or-later.

@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint and build
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            git ca-certificates python3 pyflakes3 shellcheck lintian fakeroot xz-utils \
+            appstream desktop-file-utils >/dev/null
+
+      - uses: actions/checkout@v4
+
+      - name: Python
+        run: |
+          python3 -m py_compile cinch.py
+          pyflakes3 cinch.py
+
+      - name: Shell scripts
+        run: shellcheck build-deb.sh scripts/*.sh
+
+      - name: Desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate packaging/cinch.desktop
+          appstreamcli validate --no-net --pedantic packaging/io.github.librelifecode.cinch.metainfo.xml
+
+      - name: Build .deb
+        run: ./build-deb.sh
+
+      - name: Lintian
+        run: lintian --fail-on error,warning --tag-display-limit 0 dist/*.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cinch-deb
+          path: dist/*.deb

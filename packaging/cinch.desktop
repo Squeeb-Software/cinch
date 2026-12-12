@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Cinch
+GenericName=Video Encoder
+Comment=Drag and drop videos to batch-encode them with NVIDIA NVENC or the CPU
+Exec=cinch %F
+Icon=cinch
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=encode;transcode;convert;compress;ffmpeg;nvenc;hevc;av1;
+MimeType=video/mp4;video/x-matroska;video/quicktime;video/x-msvideo;video/webm;video/mpeg;video/x-flv;video/x-ms-wmv;video/mp2t;video/3gpp;
+StartupWMClass=Cinch

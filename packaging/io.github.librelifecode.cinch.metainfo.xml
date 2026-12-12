@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.librelifecode.cinch</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Cinch</name>
+  <summary>Drag-and-drop batch video encoder</summary>
+  <developer id="io.github.librelifecode">
+    <name>Libre Life</name>
+  </developer>
+  <description>
+    <p>
+      Cinch batch-encodes videos with ffmpeg. Drop files or folders on the
+      window, pick a preset, and it works through the queue.
+    </p>
+    <ul>
+      <li>H.264, HEVC and AV1 on an NVIDIA GPU (NVENC)</li>
+      <li>AV1 and VP9 on the CPU (SVT-AV1, libvpx)</li>
+      <li>MP4, MKV, WebM or MOV output, keeping audio and subtitles</li>
+      <li>Parallel encodes, resolution limits and saveable presets</li>
+      <li>Optional guarantee that output is never bigger than the source</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">cinch.desktop</launchable>
+  <url type="homepage">https://github.com/librelifecode/cinch</url>
+  <url type="bugtracker">https://github.com/librelifecode/cinch/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/librelifecode/cinch/main/docs/screenshot.png</image>
+      <caption>The encoding queue</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>cinch</binary>
+  </provides>
+  <releases>
+    <release version="1.0.0" date="2026-12-12">
+      <description>
+        <p>First public release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -1,0 +1,9 @@
+# build output
+dist/
+*.deb
+__pycache__/
+*.pyc
+
+# local only
+backup/
+nvencoder.desktop
