@@ -22,11 +22,11 @@
     </ul>
   </description>
   <launchable type="desktop-id">cinch.desktop</launchable>
-  <url type="homepage">https://github.com/librelifecode/cinch</url>
-  <url type="bugtracker">https://github.com/librelifecode/cinch/issues</url>
+  <url type="homepage">https://github.com/Squeeb-Software/cinch</url>
+  <url type="bugtracker">https://github.com/Squeeb-Software/cinch/issues</url>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/librelifecode/cinch/main/docs/screenshot.png</image>
+      <image>https://raw.githubusercontent.com/Squeeb-Software/cinch/main/docs/screenshot.png</image>
       <caption>The encoding queue</caption>
     </screenshot>
   </screenshots>

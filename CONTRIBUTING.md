@@ -4,7 +4,7 @@ Thanks for your interest in improving Cinch!
 
 ## Reporting bugs
 
-Open an [issue](https://github.com/librelifecode/cinch/issues/new/choose) and include:
+Open an [issue](https://github.com/Squeeb-Software/cinch/issues/new/choose) and include:
 
 - the output of `cinch --version`, `ffmpeg -version | head -1` and, for GPU problems, `nvidia-smi`
 - your distribution and version

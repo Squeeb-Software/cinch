@@ -7,10 +7,10 @@
 **Drag-and-drop batch video encoder for Linux.**<br>
 Drop in videos, pick a preset, and Cinch works through the queue with ffmpeg, on your NVIDIA GPU or the CPU.
 
-[![CI](https://github.com/librelifecode/cinch/actions/workflows/ci.yml/badge.svg)](https://github.com/librelifecode/cinch/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/librelifecode/cinch?color=4a9a1e)](https://github.com/librelifecode/cinch/releases/latest)
+[![CI](https://github.com/Squeeb-Software/cinch/actions/workflows/ci.yml/badge.svg)](https://github.com/Squeeb-Software/cinch/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Squeeb-Software/cinch?color=4a9a1e)](https://github.com/Squeeb-Software/cinch/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
-[![apt repository](https://img.shields.io/badge/apt-librelifecode.github.io%2Fcinch-A81D33?logo=debian)](https://librelifecode.github.io/cinch/)
+[![apt repository](https://img.shields.io/badge/apt-squeeb--software.github.io%2Fcinch-A81D33?logo=debian)](https://squeeb-software.github.io/cinch/)
 
 <img src="docs/screenshot.png" alt="Cinch encoding two videos in parallel on the GPU" width="820">
 
@@ -34,14 +34,14 @@ Drop in videos, pick a preset, and Cinch works through the queue with ffmpeg, on
 Add the signed apt repository and install Cinch. After that, updates come through `apt upgrade` or your software updater.
 
 ```bash
-sudo curl -fsSLo /usr/share/keyrings/cinch-archive-keyring.gpg https://librelifecode.github.io/cinch/cinch-archive-keyring.gpg
-sudo curl -fsSLo /etc/apt/sources.list.d/cinch.sources https://librelifecode.github.io/cinch/cinch.sources
+sudo curl -fsSLo /usr/share/keyrings/cinch-archive-keyring.gpg https://squeeb-software.github.io/cinch/cinch-archive-keyring.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/cinch.sources https://squeeb-software.github.io/cinch/cinch.sources
 sudo apt update && sudo apt install cinch
 ```
 
 ### Or download the .deb
 
-Grab `cinch_<version>_all.deb` from the [latest release](https://github.com/librelifecode/cinch/releases/latest) and install it:
+Grab `cinch_<version>_all.deb` from the [latest release](https://github.com/Squeeb-Software/cinch/releases/latest) and install it:
 
 ```bash
 sudo apt install ./cinch_*_all.deb
@@ -53,7 +53,7 @@ The package adds the same apt repository, so you get updates either way.
 
 ```bash
 sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 ffmpeg
-git clone https://github.com/librelifecode/cinch.git
+git clone https://github.com/Squeeb-Software/cinch.git
 cd cinch
 ./cinch.py
 ```
@@ -102,7 +102,7 @@ Settings and your own presets are saved in `~/.config/cinch/settings.json`.
 
 ## Updates and the apt repository
 
-The repository at **<https://librelifecode.github.io/cinch>** is rebuilt and signed by CI every time a release is tagged. Its signing key fingerprint is:
+The repository at **<https://squeeb-software.github.io/cinch>** is rebuilt and signed by CI every time a release is tagged. Its signing key fingerprint is:
 
 ```text
 9C1C E97F 0195 2954 142E  F0A4 52DD 0752 6C15 7EAE
@@ -124,7 +124,7 @@ The version comes from `__version__` in [`cinch.py`](cinch.py). See [CONTRIBUTIN
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and open an [issue](https://github.com/librelifecode/cinch/issues) first for larger changes.
+Bug reports, ideas and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and open an [issue](https://github.com/Squeeb-Software/cinch/issues) first for larger changes.
 
 ## License
 

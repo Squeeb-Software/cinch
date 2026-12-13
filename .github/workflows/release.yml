@@ -56,7 +56,7 @@ jobs:
 
           ## Install
 
-          **apt repository (recommended, gets automatic updates):** see the [install instructions](https://github.com/librelifecode/cinch#install).
+          **apt repository (recommended, gets automatic updates):** see the [install instructions](https://github.com/Squeeb-Software/cinch#install).
 
           **Direct download:** \`sudo apt install ./cinch_${V}_all.deb\`. The package adds the apt repository too.
           NOTES

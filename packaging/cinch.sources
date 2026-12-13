@@ -1,8 +1,8 @@
-## Cinch - https://github.com/librelifecode/cinch
+## Cinch - https://github.com/Squeeb-Software/cinch
 ## Added by the cinch package so that updates arrive with normal system updates.
 ## Removing the cinch package (apt purge cinch) removes this file.
 Types: deb
-URIs: https://librelifecode.github.io/cinch
+URIs: https://squeeb-software.github.io/cinch
 Suites: stable
 Components: main
 Signed-By: /usr/share/keyrings/cinch-archive-keyring.gpg

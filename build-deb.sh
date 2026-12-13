@@ -16,7 +16,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SRC_VERSION=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$HERE/cinch.py")
 VERSION=${VERSION:-$SRC_VERSION}
 MAINTAINER=${MAINTAINER:-"Libre Life <364239721+librelifecode@users.noreply.github.com>"}
-HOMEPAGE=https://github.com/librelifecode/cinch
+HOMEPAGE=https://github.com/Squeeb-Software/cinch
 # Reproducible timestamps: last commit time if in git, else now.
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$HERE" log -1 --format=%ct 2>/dev/null || date +%s)}
 

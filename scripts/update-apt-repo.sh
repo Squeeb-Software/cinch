@@ -4,7 +4,7 @@
 #   scripts/update-apt-repo.sh <repo-dir> <file.deb>...
 #
 # <repo-dir> is a checkout of the gh-pages branch, served at
-# https://librelifecode.github.io/cinch. The signing key must be in the
+# https://squeeb-software.github.io/cinch. The signing key must be in the
 # GnuPG keyring; set SIGNING_KEY to its fingerprint (or it uses the default key).
 #
 # Layout produced:
