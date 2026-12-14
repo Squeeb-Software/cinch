@@ -6,6 +6,15 @@ All notable changes to Cinch are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-13
+
+### Added
+
+- Two-pass encoding option. VP9 and DVD run two full passes; NVENC uses its built-in full-resolution analysis pass. The progress bar shows which pass is running.
+- DVD output: MPEG-2 for DVD-Video in NTSC (720×480, 29.97 fps) or PAL (720×576, 25 fps), with AC-3 audio at 48 kHz in a DVD-compliant `.mpg` program stream. Any picture shape is letterboxed or pillarboxed into 16:9 or 4:3, and the quality setting becomes the video bitrate.
+- Two new presets: "DVD · NTSC" and "DVD · PAL" (two-pass by default).
+- CPU, RAM and GPU usage meters in the status bar. Hover a meter for details, including video memory and NVENC load on NVIDIA cards. AMD GPUs are read from sysfs.
+
 ## [1.0.0] - 2026-12-12
 
 First public release.
@@ -24,5 +33,6 @@ First public release.
 - Debian package with desktop entry, icon, AppStream metadata and man page.
 - Signed apt repository at <https://librelifecode.github.io/cinch>. The package subscribes to it so updates arrive automatically.
 
-[Unreleased]: https://github.com/librelifecode/cinch/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/librelifecode/cinch/releases/tag/v1.0.0
+[Unreleased]: https://github.com/Squeeb-Software/cinch/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Squeeb-Software/cinch/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/Squeeb-Software/cinch/releases/tag/v1.0.0

@@ -17,6 +17,9 @@
       <li>H.264, HEVC and AV1 on an NVIDIA GPU (NVENC)</li>
       <li>AV1 and VP9 on the CPU (SVT-AV1, libvpx)</li>
       <li>MP4, MKV, WebM or MOV output, keeping audio and subtitles</li>
+      <li>DVD-Video MPEG-2 output in NTSC or PAL</li>
+      <li>Two-pass encoding</li>
+      <li>Live CPU, RAM and GPU usage</li>
       <li>Parallel encodes, resolution limits and saveable presets</li>
       <li>Optional guarantee that output is never bigger than the source</li>
     </ul>
@@ -35,6 +38,16 @@
     <binary>cinch</binary>
   </provides>
   <releases>
+    <release version="1.1.0" date="2026-12-13">
+      <description>
+        <p>Two-pass encoding, DVD output and a system usage monitor.</p>
+        <ul>
+          <li>Two-pass encoding for VP9, DVD and NVENC</li>
+          <li>MPEG-2 DVD-Video output (NTSC and PAL) with two new presets</li>
+          <li>CPU, RAM and GPU usage meters in the status bar</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-12">
       <description>
         <p>First public release.</p>

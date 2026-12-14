@@ -2,7 +2,8 @@
 """Cinch - drag & drop videos, batch-encode them with ffmpeg.
 
 H.264/HEVC are encoded on an NVIDIA GPU (NVENC); AV1/VP9 on the CPU (SVT-AV1 /
-libvpx) unless the GPU can encode AV1. Output to MP4, MKV, WebM or MOV.
+libvpx) unless the GPU can encode AV1; MPEG-2 for DVDs on the CPU. Output to
+MP4, MKV, WebM, MOV or DVD-Video MPEG-2 program streams.
 
 Requires: python3-gi, gir1.2-gtk-3.0, ffmpeg; an NVIDIA GPU + driver for NVENC.
 
@@ -15,8 +16,10 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -28,7 +31,7 @@ gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 APP_NAME = "Cinch"
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 VIDEO_EXTS = {
     ".mp4", ".m4v", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".mpg", ".mpeg",
@@ -53,28 +56,42 @@ CONTAINERS = {
     "mov": {"label": "MOV", "fmt": "mov", "ext": ".mov", "audio": "aac",
             "copy_ok": {"aac", "mp3", "alac", "ac3", "pcm_s16le", "pcm_s24le"},
             "video": {"h264", "hevc", "prores", "mpeg4", "mjpeg"}},
+    "dvd": {"label": "DVD (MPEG-2 .mpg)", "fmt": "dvd", "ext": ".mpg", "audio": "ac3",
+            "copy_ok": {"ac3"}, "video": {"mpeg2video"}},
 }
 
 # ---- video encoders --------------------------------------------------------
-# kind: nvenc (GPU) | cpu | copy.  q = default quality; qmax = top of its scale.
+# kind: nvenc (GPU) | cpu | copy.  q = default quality; qmin/qmax/qstep = its scale.
+# two_pass: "multipass" (NVENC's built-in, one ffmpeg run) | "passes" (two ffmpeg runs) | None
+# dvd: the DVD-Video standard this encoder produces (720×480 NTSC or 720×576 PAL)
 VCODECS = {
     "h264_nvenc": {"label": "H.264 · NVIDIA GPU", "kind": "nvenc", "q": 23, "qmax": 51,
-                   "containers": {"mp4", "mkv", "mov"}, "ten_bit": False},
+                   "containers": {"mp4", "mkv", "mov"}, "ten_bit": False, "two_pass": "multipass"},
     "hevc_nvenc": {"label": "HEVC / H.265 · NVIDIA GPU", "kind": "nvenc", "q": 26, "qmax": 51,
-                   "containers": {"mp4", "mkv", "mov"}, "ten_bit": True},
+                   "containers": {"mp4", "mkv", "mov"}, "ten_bit": True, "two_pass": "multipass"},
     "av1_nvenc": {"label": "AV1 · NVIDIA GPU", "kind": "nvenc", "q": 30, "qmax": 51,
-                  "containers": {"mp4", "mkv", "webm"}, "ten_bit": True},
+                  "containers": {"mp4", "mkv", "webm"}, "ten_bit": True, "two_pass": "multipass"},
     "libsvtav1": {"label": "AV1 · CPU (SVT-AV1)", "kind": "cpu", "q": 32, "qmax": 63,
-                  "containers": {"mp4", "mkv", "webm"}, "ten_bit": True},
+                  "containers": {"mp4", "mkv", "webm"}, "ten_bit": True, "two_pass": None},
     "libvpx-vp9": {"label": "VP9 · CPU (libvpx)", "kind": "cpu", "q": 33, "qmax": 63,
-                   "containers": {"mp4", "mkv", "webm"}, "ten_bit": False},
+                   "containers": {"mp4", "mkv", "webm"}, "ten_bit": False, "two_pass": "passes"},
+    "mpeg2_ntsc": {"label": "MPEG-2 · DVD NTSC (720×480, 29.97 fps)", "kind": "cpu",
+                   "q": 6000, "qmin": 2000, "qmax": 8000, "qstep": 100,
+                   "containers": {"dvd"}, "ten_bit": False, "two_pass": "passes", "dvd": "ntsc"},
+    "mpeg2_pal": {"label": "MPEG-2 · DVD PAL (720×576, 25 fps)", "kind": "cpu",
+                  "q": 6000, "qmin": 2000, "qmax": 8000, "qstep": 100,
+                  "containers": {"dvd"}, "ten_bit": False, "two_pass": "passes", "dvd": "pal"},
     "copy": {"label": "Copy video – no re-encode (remux)", "kind": "copy", "q": 0, "qmax": 0,
-             "containers": set(CONTAINERS), "ten_bit": False},
+             "containers": set(CONTAINERS), "ten_bit": False, "two_pass": None},
 }
+DVD_HINT = ("Video bitrate, kbit/s. 6000 ≈ 1 h 35 min per 4.7 GB disc, "
+            "4500 ≈ 2 h 5 min, 3500 ≈ 2 h 35 min.")
 QUALITY_HINT = {
     "nvenc": "CQ: lower = better & bigger. ~19–23 near-transparent, 26–30 smaller.",
     "libsvtav1": "CRF: lower = better & bigger. ~24–30 high quality, 32–38 smaller.",
     "libvpx-vp9": "CRF: lower = better & bigger. ~28–33 high quality, 35–40 smaller.",
+    "mpeg2_ntsc": DVD_HINT,
+    "mpeg2_pal": DVD_HINT,
 }
 
 SPEEDS = ["Fastest", "Fast", "Balanced", "Slow", "Slowest"]
@@ -82,6 +99,9 @@ SPEED_VALUES = {
     "nvenc": ["p1", "p3", "p5", "p6", "p7"],
     "libsvtav1": ["12", "10", "8", "6", "4"],
     "libvpx-vp9": ["5", "4", "3", "2", "1"],
+    # MPEG-2: how hard the encoder searches (macroblock decision, trellis, motion compare)
+    "mpeg2_ntsc": [0, 1, 2, 3, 4],
+    "mpeg2_pal": [0, 1, 2, 3, 4],
 }
 
 RESOLUTIONS = [("Keep original", 0), ("2160p (4K)", 2160), ("1440p", 1440),
@@ -96,36 +116,43 @@ AUDIO_MODES = [
 BUILTIN_PRESETS = {
     "MP4 · H.264 – plays everywhere":
         dict(container="mp4", vcodec="h264_nvenc", quality=23, speed=2, max_height=0,
-             audio="stereo", subs=True, no_bigger=True),
+             audio="stereo", subs=True, no_bigger=True, two_pass=False),
     "MP4 · HEVC – about half the size":
         dict(container="mp4", vcodec="hevc_nvenc", quality=26, speed=2, max_height=0,
-             audio="stereo", subs=True, no_bigger=True),
+             audio="stereo", subs=True, no_bigger=True, two_pass=False),
     "MP4 · AV1 – small, GPU":
         dict(container="mp4", vcodec="av1_nvenc", quality=30, speed=2, max_height=0,
-             audio="stereo", subs=True, no_bigger=True),
+             audio="stereo", subs=True, no_bigger=True, two_pass=False),
     "MP4 · 720p – small for sharing":
         dict(container="mp4", vcodec="h264_nvenc", quality=26, speed=2, max_height=720,
-             audio="stereo", subs=False, no_bigger=True),
+             audio="stereo", subs=False, no_bigger=True, two_pass=False),
     "MKV · HEVC – keeps all audio & subtitles":
         dict(container="mkv", vcodec="hevc_nvenc", quality=24, speed=3, max_height=0,
-             audio="copy", subs=True, no_bigger=True),
+             audio="copy", subs=True, no_bigger=True, two_pass=False),
     "WebM · AV1 – smallest files (CPU)":
         dict(container="webm", vcodec="libsvtav1", quality=32, speed=2, max_height=0,
-             audio="stereo", subs=True, no_bigger=True),
+             audio="stereo", subs=True, no_bigger=True, two_pass=False),
     "MKV · AV1 – archive, keeps everything (CPU)":
         dict(container="mkv", vcodec="libsvtav1", quality=28, speed=3, max_height=0,
-             audio="copy", subs=True, no_bigger=True),
+             audio="copy", subs=True, no_bigger=True, two_pass=False),
     "WebM · VP9 – for web browsers (CPU)":
         dict(container="webm", vcodec="libvpx-vp9", quality=33, speed=2, max_height=0,
-             audio="stereo", subs=True, no_bigger=True),
+             audio="stereo", subs=True, no_bigger=True, two_pass=False),
+    "DVD · NTSC – for DVD players (US, Japan…)":
+        dict(container="dvd", vcodec="mpeg2_ntsc", quality=6000, speed=3, max_height=0,
+             audio="keep", subs=False, no_bigger=False, two_pass=True),
+    "DVD · PAL – for DVD players (Europe, Australia…)":
+        dict(container="dvd", vcodec="mpeg2_pal", quality=6000, speed=3, max_height=0,
+             audio="keep", subs=False, no_bigger=False, two_pass=True),
     "Remux to MKV – no re-encode, instant":
         dict(container="mkv", vcodec="copy", quality=0, speed=2, max_height=0,
-             audio="copy", subs=True, no_bigger=False),
+             audio="copy", subs=True, no_bigger=False, two_pass=False),
     "Remux to MP4 – no re-encode, instant":
         dict(container="mp4", vcodec="copy", quality=0, speed=2, max_height=0,
-             audio="copy", subs=True, no_bigger=False),
+             audio="copy", subs=True, no_bigger=False, two_pass=False),
 }
-PRESET_KEYS = ("container", "vcodec", "quality", "speed", "max_height", "audio", "subs", "no_bigger")
+PRESET_KEYS = ("container", "vcodec", "quality", "speed", "max_height", "audio", "subs", "no_bigger",
+               "two_pass")
 
 # Encoding strategies, tried in order until one succeeds.
 #   gpu : decode + scale on the GPU (NVENC encoders only; fastest)
@@ -152,6 +179,8 @@ def detect_encoders():
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return {"copy"}, "ffmpeg is not installed (sudo apt install ffmpeg)"
     avail = {"copy"} | {k for k in ("libsvtav1", "libvpx-vp9") if f" {k} " in listing}
+    if " mpeg2video " in listing and " ac3 " in listing:
+        avail |= {"mpeg2_ntsc", "mpeg2_pal"}
     nvenc_err = ""
     for enc in ("h264_nvenc", "hevc_nvenc", "av1_nvenc"):
         if f" {enc} " not in listing:
@@ -209,7 +238,9 @@ def audio_plan(info, opts):
         if mode == "copy" and (cont["copy_ok"] is None or codec in cont["copy_ok"]):
             plan.append(("copy", None, src_bps or 160_000))
             continue
-        if mode == "stereo":
+        if target == "ac3":  # DVD: AC-3 at most 5.1, 448 kbit/s
+            br = 192_000 if mode == "stereo" or ch <= 2 else 448_000
+        elif mode == "stereo":
             br = 128_000 if opus else 192_000
         else:  # keep channels (also the fallback for copy)
             br = (min(510, max(96, 48 * ch)) if opus else min(512, max(96, 64 * ch))) * 1000
@@ -288,6 +319,8 @@ def subtitle_plan(info, opts):
     if not opts.get("subs"):
         return []
     container = opts["container"]
+    if container == "dvd":
+        return []
     plan = []
     for i, c in enumerate(info["sub_codecs"]):
         if container == "mkv":
@@ -297,17 +330,46 @@ def subtitle_plan(info, opts):
     return plan
 
 
-def build_ffmpeg_args(src, dst, info, opts, strategy):
-    """Return the ffmpeg argument list for one encode attempt."""
+def uses_passes(opts):
+    """True if these settings encode in two separate ffmpeg runs."""
+    return bool(opts.get("two_pass")) and VCODECS[opts["vcodec"]]["two_pass"] == "passes"
+
+
+def dvd_filter(info, standard):
+    """Video filter that fits any picture into a DVD frame: square pixels first, then
+    letter/pillarbox into a 16:9 or 4:3 canvas, then squeeze to the DVD frame size."""
+    w, h = info["width"] or 16, info["height"] or 9
+    try:
+        num, den = (int(x) for x in str(info["video"].get("sample_aspect_ratio", "1:1")).split(":"))
+        sar = num / den if num > 0 and den > 0 else 1
+    except (ValueError, AttributeError):
+        sar = 1
+    if info.get("rotation") and abs(info["rotation"]) % 180 == 90:
+        w, h = h, w
+    wide = w * sar / h > 1.55  # between 4:3 (1.33) and 16:9 (1.78)
+    cw, ch = (1024, 576) if wide else (768, 576)
+    fh = 480 if standard == "ntsc" else 576
+    return (f"scale=w='trunc(iw*sar/2)*2':h=ih,setsar=1,"
+            f"scale={cw}:{ch}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2,"
+            f"scale=720:{fh}:flags=lanczos,setdar={'16/9' if wide else '4/3'},format=yuv420p")
+
+
+def build_ffmpeg_args(src, dst, info, opts, strategy, pass_no=0, passlog=None):
+    """Return the ffmpeg argument list for one encode attempt.
+
+    pass_no is 0 for a normal encode, or 1/2 for the passes of a two-pass encode;
+    pass 1 only analyses the video and writes its statistics to passlog."""
     vc = opts["vcodec"]
     spec = VCODECS[vc]
     kind = spec["kind"]
     container = opts["container"]
+    dvd = spec.get("dvd")
     ten_bit = any(t in info["pix_fmt"] for t in ("10", "12"))
     keep_10bit = spec["ten_bit"] and ten_bit
     max_h = opts["max_height"]  # limit applies to the short side, so portrait videos work too
     w, h = info["width"] or 0, info["height"] or 0
-    need_scale = kind != "copy" and bool(max_h) and min(w, h) > max_h
+    need_scale = kind != "copy" and not dvd and bool(max_h) and min(w, h) > max_h
 
     args = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error",
             "-progress", "pipe:1", "-nostats"]
@@ -320,12 +382,15 @@ def build_ffmpeg_args(src, dst, info, opts, strategy):
         # RTX 20xx) makes ffmpeg reject every frame and never exit.
         args += ["-xerror"]
     args += ["-i", src, "-map", "0:V:0"]
-    if opts["audio"] != "none":
+    first_pass = pass_no == 1
+    if opts["audio"] != "none" and not first_pass:
         args += ["-map", "0:a?"]
-    subs = subtitle_plan(info, opts)
+    subs = [] if first_pass else subtitle_plan(info, opts)
     for i, _c in subs:
         args += ["-map", f"0:s:{i}"]
-    if container == "mkv" and opts.get("subs") and info.get("has_attachments"):
+    attachments = (container == "mkv" and opts.get("subs") and info.get("has_attachments")
+                   and not first_pass)
+    if attachments:
         args += ["-map", "0:t?"]  # fonts for styled (ASS) subtitles
 
     # ---- video
@@ -336,7 +401,9 @@ def build_ffmpeg_args(src, dst, info, opts, strategy):
             pix = "p010le" if keep_10bit else "yuv420p"
         else:
             pix = "yuv420p10le" if keep_10bit else "yuv420p"
-        if strategy == "gpu":
+        if dvd:
+            vf = dvd_filter(info, dvd)
+        elif strategy == "gpu":
             if need_scale:
                 dims = f"w=-2:h={max_h}" if w >= h else f"w={max_h}:h=-2"
                 vf = f"scale_cuda={dims}:interp_algo=lanczos:format={pix}"
@@ -358,6 +425,9 @@ def build_ffmpeg_args(src, dst, info, opts, strategy):
         if kind == "nvenc":
             args += ["-c:v", vc, "-preset", speed, "-tune", "hq", "-rc", "vbr", "-cq", q,
                      "-b:v", "0", "-spatial-aq", "1", "-rc-lookahead", "32"]
+            if opts.get("two_pass"):
+                # NVENC's two-pass: a full-resolution first pass inside the same encode.
+                args += ["-multipass", "fullres"]
             if vc != "av1_nvenc":
                 args += ["-temporal-aq", "1", "-bf", "3", "-b_ref_mode", "middle"]
             if cap:
@@ -376,12 +446,40 @@ def build_ffmpeg_args(src, dst, info, opts, strategy):
             args += ["-c:v", "libvpx-vp9", "-deadline", "good", "-cpu-used", speed,
                      "-row-mt", "1", "-tile-columns", "2", "-auto-alt-ref", "1",
                      "-lag-in-frames", "25", "-crf", q, "-b:v", str(cap or 0)]
+        elif dvd:
+            # -target sets the DVD-Video essentials: MPEG-2 MP@ML, frame size and rate,
+            # GOP length, 9.8 Mbit/s mux limit and the VOB-compatible program stream.
+            kbps = int(opts["quality"])
+            if cap:
+                kbps = max(1500, min(kbps, cap // 1000))
+            args += ["-target", f"{dvd}-dvd", "-c:v", "mpeg2video",
+                     "-b:v", f"{kbps}k", "-maxrate", "9000k", "-minrate", "0",
+                     "-bufsize", "1835k", "-dc", "10"]
+            effort = speed
+            if effort >= 1:
+                args += ["-mbd", "rd"]
+            if effort >= 2:
+                args += ["-trellis", "1", "-cmp", "2", "-subcmp", "2"]
+            if effort >= 3:
+                args += ["-mpv_flags", "+mv0", "-last_pred", "2"]
+            if effort >= 4:
+                args += ["-precmp", "2", "-dia_size", "2", "-pre_dia_size", "2"]
+        if pass_no:
+            args += ["-pass", str(pass_no), "-passlogfile", passlog]
         if vc == "hevc_nvenc" and container in ("mp4", "mov"):
             args += ["-tag:v", "hvc1"]  # needed for Apple devices to play HEVC
+
+    if first_pass:
+        # Pass 1 only gathers statistics about the video; nothing is written.
+        return args + ["-an", "-sn", "-dn", "-f", "null", os.devnull]
 
     # ---- audio
     for i, (acodec, br, _est) in enumerate(audio_plan(info, opts)):
         args += [f"-c:a:{i}", acodec]
+        if acodec == "ac3":
+            args += [f"-ar:a:{i}", "48000"]  # DVD audio is always 48 kHz
+            if opts["audio"] != "stereo" and info["audio_channels"][i] > 6:
+                args += [f"-ac:a:{i}", "6"]  # AC-3 tops out at 5.1
         if br:
             args += [f"-b:a:{i}", str(br)]
             if acodec == "libopus" and opts["audio"] != "stereo":
@@ -396,9 +494,11 @@ def build_ffmpeg_args(src, dst, info, opts, strategy):
             args += [f"-c:s:{j}", scodec]
     else:
         args += ["-sn"]
-    if container == "mkv" and opts.get("subs") and info.get("has_attachments"):
+    if attachments:
         args += ["-c:t", "copy"]
-    args += ["-dn", "-map_metadata", "0", "-map_chapters", "0"]
+    args += ["-dn", "-map_metadata", "0"]
+    if container != "dvd":
+        args += ["-map_chapters", "0"]
     if container in ("mp4", "mov"):
         args += ["-movflags", "+faststart"]
     args += ["-f", CONTAINERS[container]["fmt"], dst]
@@ -589,6 +689,8 @@ class Job:
         self.opts = None
         self.strategies = []
         self.strategy = None
+        self.pass_no = 0      # 0 = single pass, else 1 or 2
+        self.passdir = None   # temporary folder for the two-pass statistics
         self.started_at = None
         self.elapsed = None
         self._buf = b""
@@ -645,14 +747,29 @@ class Job:
 
     def _run_next_strategy(self):
         self.strategy = self.strategies.pop(0)
+        self.pass_no = 1 if uses_passes(self.opts) else 0
+        self._run_pass()
+
+    def _run_pass(self):
         self.state = Job.RUNNING
-        self.progress = 0.0
+        self.progress = 0.5 if self.pass_no == 2 else 0.0
         self._buf = b""
         self._errbuf = b""
         self._last_advance = time.time()
         self._last_out_time = -1
         self.tmp = self.dst + ".part"
-        args = build_ffmpeg_args(self.src, self.tmp, self.info, self.opts, self.strategy)
+        passlog = None
+        if self.pass_no:
+            if not self.passdir:
+                try:
+                    self.passdir = tempfile.mkdtemp(prefix="cinch-2pass-")
+                except OSError as ex:
+                    self._fail(f"Can't create a folder for two-pass statistics: {ex}")
+                    return
+            passlog = os.path.join(self.passdir, "pass")
+            self.log.append(f"-- two-pass encode: pass {self.pass_no} of 2 --")
+        args = build_ffmpeg_args(self.src, self.tmp, self.info, self.opts, self.strategy,
+                                 self.pass_no, passlog)
         self._hw_decode_failed = False
         self.log.append(f"$ ffmpeg {' '.join(args)}")
         self.proc = self._spawn(["ffmpeg"] + args, on_stdout=self._on_progress,
@@ -722,13 +839,16 @@ class Job:
                 self._last_out_time = int(t)
                 self._last_advance = time.time()
             if dur:
-                self.progress = max(0.0, min(1.0, int(t) / 1e6 / dur))
+                done = max(0.0, min(1.0, int(t) / 1e6 / dur))
+                # Two passes each take half of the bar.
+                self.progress = (self.pass_no - 1 + done) / 2 if self.pass_no else done
         if "speed" in kv and kv["speed"] not in ("N/A", ""):
             self.speed = kv["speed"]
             try:
                 sp = float(self.speed.rstrip("x"))
                 if sp > 0 and dur:
-                    self.eta = dur * (1 - self.progress) / sp
+                    left = 2 * (1 - self.progress) if self.pass_no else 1 - self.progress
+                    self.eta = dur * left / sp
             except ValueError:
                 pass
         self.on_changed(self)
@@ -740,8 +860,13 @@ class Job:
         if self._errbuf:
             self._add_log_lines([self._errbuf])
             self._errbuf = b""
+        if code == 0 and self.pass_no == 1:
+            self.pass_no = 2
+            self._run_pass()
+            return
         if code == 0 and os.path.exists(self.tmp) and os.path.getsize(self.tmp) > 0:
             os.replace(self.tmp, self.dst)
+            self._remove_passdir()
             self.state = Job.DONE
             self.progress = 1.0
             self.elapsed = time.time() - self.started_at
@@ -798,7 +923,13 @@ class Job:
         self.eta = None
         self.on_changed(self)
 
+    def _remove_passdir(self):
+        if self.passdir:
+            shutil.rmtree(self.passdir, ignore_errors=True)
+            self.passdir = None
+
     def _remove_tmp(self):
+        self._remove_passdir()
         if self.tmp and os.path.exists(self.tmp):
             try:
                 os.remove(self.tmp)
@@ -878,6 +1009,174 @@ class DropArea(Gtk.DrawingArea):
         cr.move_to((w - tw) / 2, (h - th) / 2)
         PangoCairo.show_layout(cr, layout)
         return False
+
+
+# ---- system usage --------------------------------------------------------------
+def read_cpu_times():
+    """(busy, total) jiffies for all CPUs together, from /proc/stat."""
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            fields = [int(x) for x in f.readline().split()[1:]]
+    except (OSError, ValueError):
+        return None
+    idle = fields[3] + (fields[4] if len(fields) > 4 else 0)  # idle + iowait
+    total = sum(fields[:8])  # guest time is already counted in user/nice
+    return total - idle, total
+
+
+def read_memory():
+    """(used, total) bytes of RAM, from /proc/meminfo."""
+    info = {}
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                info[key] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    total = info.get("MemTotal")
+    avail = info.get("MemAvailable", info.get("MemFree"))
+    if not total or avail is None:
+        return None
+    return total - avail, total
+
+
+def parse_nvidia_smi(text):
+    """[(gpu %, encoder %, vram used bytes, vram total bytes)] from nvidia-smi CSV."""
+    gpus = []
+    for line in text.strip().splitlines():
+        try:
+            gpu, enc, used, total = (float(x) for x in line.split(","))
+        except ValueError:
+            continue
+        gpus.append((gpu, enc, used * 1024 * 1024, total * 1024 * 1024))
+    return gpus
+
+
+def read_drm_gpus():
+    """[(gpu %, None, vram used, vram total)] for AMD (and other) cards that report it in sysfs."""
+    gpus = []
+    for dev in sorted(Path("/sys/class/drm").glob("card[0-9]*/device")):
+        if "-" in dev.parent.name:
+            continue  # a connector (card0-HDMI-A-1), not a card
+        try:
+            busy = float((dev / "gpu_busy_percent").read_text())
+        except (OSError, ValueError):
+            continue
+        try:
+            used = float((dev / "mem_info_vram_used").read_text())
+            total = float((dev / "mem_info_vram_total").read_text())
+        except (OSError, ValueError):
+            used = total = 0
+        gpus.append((busy, None, used, total))
+    return gpus
+
+
+class UsageMeter(Gtk.Box):
+    """A label, a small bar and a value, e.g.  CPU [####    ] 48%"""
+
+    def __init__(self, name):
+        super().__init__(spacing=4)
+        self.bar = Gtk.LevelBar(min_value=0, max_value=1, valign=Gtk.Align.CENTER)
+        for offset in (Gtk.LEVEL_BAR_OFFSET_LOW, Gtk.LEVEL_BAR_OFFSET_HIGH, "full"):
+            self.bar.remove_offset_value(offset)  # no "good/bad" colours: it's just usage
+        self.bar.set_size_request(56, 8)
+        self.value = Gtk.Label(xalign=0, width_chars=4)
+        self.value.get_style_context().add_class("dim-label")
+        self.pack_start(Gtk.Label(label=name), False, False, 0)
+        self.pack_start(self.bar, False, False, 0)
+        self.pack_start(self.value, False, False, 0)
+
+    def set(self, fraction, text, tip):
+        self.bar.set_value(max(0.0, min(1.0, fraction)))
+        self.value.set_text(text)
+        self.set_tooltip_text(tip)
+
+
+class SystemMonitor(Gtk.Box):
+    """CPU, RAM and GPU usage, refreshed every couple of seconds."""
+
+    INTERVAL_MS = 2000
+
+    def __init__(self):
+        super().__init__(spacing=14)
+        self.cpu = UsageMeter("CPU")
+        self.ram = UsageMeter("RAM")
+        self.gpu = UsageMeter("GPU")
+        for m in (self.cpu, self.ram, self.gpu):
+            self.pack_start(m, False, False, 0)
+        self.gpu.set_no_show_all(True)
+        self._cpu_prev = read_cpu_times()
+        self._smi = shutil.which("nvidia-smi")
+        self._smi_busy = False
+        self._timer = GLib.timeout_add(self.INTERVAL_MS, self._tick)
+        self.connect("destroy", self._stop)
+        self._tick()
+
+    def _stop(self, *_):
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+
+    def _tick(self):
+        now = read_cpu_times()
+        if now and self._cpu_prev:
+            busy, total = now[0] - self._cpu_prev[0], now[1] - self._cpu_prev[1]
+            if total > 0:
+                frac = busy / total
+                self.cpu.set(frac, f"{frac * 100:.0f}%",
+                             f"CPU: {frac * 100:.0f}% of {os.cpu_count() or '?'} threads in use")
+        self._cpu_prev = now or self._cpu_prev
+        mem = read_memory()
+        if mem:
+            used, total = mem
+            self.ram.set(used / total, f"{used / total * 100:.0f}%",
+                         f"RAM: {fmt_size(used)} of {fmt_size(total)} in use")
+        self._update_gpu()
+        return True
+
+    def _update_gpu(self):
+        if self._smi:
+            if self._smi_busy:
+                return  # the previous query hasn't answered yet
+            out = bytearray()
+            try:
+                self._smi_busy = True
+                Proc([self._smi, "--query-gpu=utilization.gpu,utilization.encoder,"
+                      "memory.used,memory.total", "--format=csv,noheader,nounits"],
+                     on_stdout=out.extend,
+                     on_exit=lambda code: self._smi_done(code, bytes(out)))
+            except GLib.Error:
+                self._smi_busy = False
+                self._smi = None
+            return
+        self._show_gpus(read_drm_gpus())
+
+    def _smi_done(self, code, out):
+        self._smi_busy = False
+        gpus = parse_nvidia_smi(out.decode(errors="replace")) if code == 0 else []
+        if not gpus:
+            self._smi = None  # no NVIDIA driver running: fall back to sysfs from now on
+            gpus = read_drm_gpus()
+        self._show_gpus(gpus)
+
+    def _show_gpus(self, gpus):
+        if not gpus:
+            self.gpu.hide()
+            return
+        gpu, enc, used, total = max(gpus, key=lambda g: g[0])  # the busiest card
+        lines = [f"GPU: {gpu:.0f}% busy"]
+        if enc is not None:
+            lines.append(f"Video encoder (NVENC): {enc:.0f}% busy")
+        if total:
+            lines.append(f"Video memory: {fmt_size(used)} of {fmt_size(total)} in use")
+        if len(gpus) > 1:
+            lines.append(f"(busiest of {len(gpus)} GPUs)")
+        text = f"{gpu:.0f}%" if enc is None else f"{gpu:.0f}% · enc {enc:.0f}%"
+        self.gpu.set(gpu / 100, text, "\n".join(lines))
+        self.gpu.value.set_width_chars(len(text))
+        self.gpu.set_no_show_all(False)  # show_all() skips widgets marked no-show-all
+        self.gpu.show_all()
 
 
 def hbox(*items, spacing=6):
@@ -982,7 +1281,16 @@ class MainWindow:
             "several times larger when converted to H.264. With the cap, demanding scenes\n"
             "in such files may look slightly softer than the source.")
         self.no_bigger.connect("toggled", self._setting_changed)
+        self.two_pass = Gtk.CheckButton(label="Two-pass encoding")
+        self.two_pass.set_tooltip_text(
+            "Analyses the whole video first, then encodes it using what it learned:\n"
+            "bits go where they are needed, so quality is more even at the same size.\n"
+            "VP9 and DVD: two full runs, about twice as long.\n"
+            "NVENC: an extra analysis pass on the GPU, only a little slower.\n"
+            "Not available for SVT-AV1 in quality mode.")
+        self.two_pass.connect("toggled", self._setting_changed)
         form_row(right, "", hbox(self.subs, self.no_bigger, spacing=16))
+        form_row(right, "", self.two_pass)
 
         self.parallel = Gtk.SpinButton.new_with_range(1, 6, 1)
         self.parallel.set_tooltip_text("How many files to encode at once.\n"
@@ -1016,7 +1324,7 @@ class MainWindow:
         self.tree.set_tooltip_column(C_TIP)
         self._add_text_column("File", C_NAME, expand=True, ellipsize=Pango.EllipsizeMode.MIDDLE)
         self._add_text_column("Duration", C_DUR, 75)
-        self._add_text_column("Status", C_STATUS, 150, colored=True)
+        self._add_text_column("Status", C_STATUS, 210, colored=True)
         prog = Gtk.CellRendererProgress()
         col = Gtk.TreeViewColumn("Progress", prog, value=C_PROG, text=C_PTEXT)
         col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
@@ -1057,7 +1365,9 @@ class MainWindow:
 
         self.status = Gtk.Label(xalign=0)
         self.status_msg = Gtk.Label(xalign=1, ellipsize=Pango.EllipsizeMode.END)
-        root.pack_start(hbox((self.status, True), (self.status_msg, True)), False, False, 0)
+        self.monitor = SystemMonitor()
+        root.pack_start(hbox((self.status, True), (self.status_msg, True), self.monitor, spacing=14),
+                        False, False, 0)
 
         # ---- drag & drop anywhere in the window -------------------------------
         self.win.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY)
@@ -1179,7 +1489,8 @@ class MainWindow:
         return {"container": self.container.value(), "vcodec": self.vcodec.value(),
                 "quality": self.quality.get_value_as_int(), "speed": self.speed.value(),
                 "max_height": self.res.value(), "audio": self.audio.value(),
-                "subs": self.subs.get_active(), "no_bigger": self.no_bigger.get_active()}
+                "subs": self.subs.get_active(), "no_bigger": self.no_bigger.get_active(),
+                "two_pass": self.two_pass.get_active() and self.two_pass.get_sensitive()}
 
     def _apply_values(self, v):
         self._quiet += 1
@@ -1197,14 +1508,21 @@ class MainWindow:
             self.audio.select(v.get("audio", "stereo"))
             self.subs.set_active(bool(v.get("subs", True)))
             self.no_bigger.set_active(bool(v.get("no_bigger", True)))
+            self.two_pass.set_active(bool(v.get("two_pass", False)))
         finally:
             self._quiet -= 1
         self._match_preset()
 
     def _comparable(self, v):
         v = dict(v)
+        v["two_pass"] = bool(v.get("two_pass"))  # presets saved before 1.1 don't have it
+        spec = VCODECS.get(v.get("vcodec"), {})
+        if not spec.get("two_pass"):
+            v["two_pass"] = False
+        if spec.get("dvd"):  # the DVD frame size is fixed
+            v["max_height"] = 0
         if v.get("vcodec") == "copy":  # these don't matter when remuxing
-            v.update(quality=0, speed=0, max_height=0, no_bigger=False)
+            v.update(quality=0, speed=0, max_height=0, no_bigger=False, two_pass=False)
         return {k: v.get(k) for k in PRESET_KEYS}
 
     def _match_preset(self):
@@ -1275,8 +1593,13 @@ class MainWindow:
         encoding = kind != "copy"
         self._quiet += 1
         if encoding:
-            self.quality.set_range(0, spec["qmax"])
+            step = spec.get("qstep", 1)
+            old = self.quality.get_value()
+            self.quality.set_increments(step, step * 10)
+            self.quality.set_range(spec.get("qmin", 0), spec["qmax"])
             if force_default and not self._quiet > 1:
+                self.quality.set_value(spec["q"])
+            elif (step > 1) != (old > 100):  # switching between a bitrate and a CRF scale
                 self.quality.set_value(spec["q"])
             self.quality_hint.set_text(QUALITY_HINT["nvenc" if kind == "nvenc" else vc])
         else:
@@ -1285,6 +1608,8 @@ class MainWindow:
         self._quiet -= 1
         for w in (self.quality, self.speed, self.res, self.no_bigger):
             w.set_sensitive(encoding)
+        self.res.set_sensitive(encoding and not spec.get("dvd"))
+        self.two_pass.set_sensitive(bool(spec.get("two_pass")))
         self._setting_changed()
 
     def _setting_changed(self, *_):
@@ -1461,6 +1786,8 @@ class MainWindow:
         status = Job.STATUS_TEXT[j.state]
         if j.state == Job.RUNNING and j.strategy:
             status += strategy_label(j.strategy, j.opts["vcodec"])
+            if j.pass_no:
+                status += f" · pass {j.pass_no}/2"
         if j.state == Job.RUNNING:
             eta = fmt_time(j.eta)
         elif j.state == Job.DONE and j.elapsed:

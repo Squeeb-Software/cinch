@@ -22,8 +22,11 @@ Drop in videos, pick a preset, and Cinch works through the queue with ffmpeg, on
 - **GPU encoding**: H.264, HEVC and AV1 through NVIDIA NVENC, with hardware decoding when possible.
 - **CPU encoding**: AV1 (SVT-AV1) and VP9 (libvpx) for machines without a suitable GPU.
 - **Output formats**: MP4, MKV, WebM and MOV, or remux with no re-encode at all.
+- **DVD-ready output**: MPEG-2 with AC-3 audio for DVD-Video, in NTSC or PAL, letterboxed to 16:9 or 4:3.
+- **Two-pass encoding**: more even quality at the same file size, for VP9, DVD and NVENC.
+- **System monitor**: live CPU, RAM and GPU usage (including NVENC load) in the status bar.
 - **Keeps your tracks**: audio and subtitle streams are carried over or converted to fit the container.
-- **Presets**: ten built-in presets, plus your own saved presets.
+- **Presets**: twelve built-in presets, plus your own saved presets.
 - **Batch friendly**: parallel encodes, live speed and ETA, a resolution cap, and an optional guarantee that output is never bigger than the source.
 - **Updates itself**: the Debian package adds a signed apt repository, so new versions arrive with your normal system updates.
 
@@ -95,6 +98,8 @@ cinch [OPTION] [FILE|FOLDER...]
 | WebM · AV1 – smallest files (CPU) | SVT-AV1 | Best compression |
 | MKV · AV1 – archive, keeps everything (CPU) | SVT-AV1 | Long-term archiving |
 | WebM · VP9 – for web browsers (CPU) | libvpx | Web embedding |
+| DVD · NTSC – for DVD players (US, Japan…) | MPEG-2 | Burning to DVD, two-pass |
+| DVD · PAL – for DVD players (Europe, Australia…) | MPEG-2 | Burning to DVD, two-pass |
 | Remux to MKV – no re-encode, instant | copy | Changing the container only |
 | Remux to MP4 – no re-encode, instant | copy | Changing the container only |
 
