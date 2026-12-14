@@ -25,3 +25,30 @@ Description: drag-and-drop batch video encoder
  Installing this package adds the Cinch apt repository so that updates
  arrive through the normal system updates.
 
+Package: cinch
+Architecture: all
+Version: 1.1.0
+Priority: optional
+Section: video
+Maintainer: Libre Life <364239721+librelifecode@users.noreply.github.com>
+Installed-Size: 208
+Depends: python3 (>= 3.9), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-pango-1.0, ffmpeg
+Suggests: nvidia-driver
+Filename: pool/main/c/cinch/cinch_1.1.0_all.deb
+Size: 27860
+MD5sum: 25e434bb309178ad1b8954a00326e079
+SHA1: 2f248b845ee898d24468ce7c7ab6e31aa7f600be
+SHA256: 30e8f893c64cee2e648cb275cb07e140eb7a05091d28aad86e01fd3dd4861c3d
+SHA512: 6e47e6018fa359f20da790d37d02773a9c3342ab0627428d2da380944de3e6f8070744df9e14bc7fddae1c3907e4391d9f8e6de17223efa90f385627be3cbffc
+Homepage: https://github.com/Squeeb-Software/cinch
+Description: drag-and-drop batch video encoder
+ Cinch batch-encodes videos with ffmpeg. Drop files or folders on the
+ window, pick a preset, and it works through the queue.
+ .
+ H.264, HEVC and AV1 are encoded on an NVIDIA GPU (NVENC) when one is
+ available; AV1 and VP9 can also be encoded on the CPU (SVT-AV1, libvpx).
+ Output to MP4, MKV, WebM or MOV, keeping audio and subtitle tracks.
+ .
+ Installing this package adds the Cinch apt repository so that updates
+ arrive through the normal system updates.
+
