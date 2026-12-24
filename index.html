@@ -34,13 +34,14 @@
     <img src="https://raw.githubusercontent.com/Squeeb-Software/cinch/main/packaging/cinch.svg" alt="">
     <div>
       <h1>Cinch apt repository</h1>
-      <p>Drag-and-drop batch video encoder for Linux. Latest version: <strong>1.1.0</strong></p>
+      <p>Drag-and-drop batch video encoder for Linux. Latest version: <strong>2.0.0</strong></p>
     </div>
   </header>
 
   <div class="card">
     <h2>Install on Debian, Ubuntu, Mint, Pop!_OS…</h2>
-    <p>Add the repository and install. Cinch is then updated with your normal system updates.</p>
+    <p>For 64-bit Intel and AMD systems with Debian 12, Ubuntu 24.04 or newer. Older ones can use
+    <code>sudo apt install cinch=1.1.0</code>. Add the repository and install; Cinch is then updated with your normal system updates.</p>
 <pre>sudo curl -fsSLo /usr/share/keyrings/cinch-archive-keyring.gpg \
   https://squeeb-software.github.io/cinch/cinch-archive-keyring.gpg
 sudo curl -fsSLo /etc/apt/sources.list.d/cinch.sources \
@@ -49,8 +50,8 @@ sudo apt update
 sudo apt install cinch</pre>
 
     <h2>Or install the .deb directly</h2>
-    <p>Download <a href="pool/main/c/cinch/cinch_1.1.0_all.deb">the latest .deb</a> and install it with
-    <code>sudo apt install ./cinch_*_all.deb</code>. The package adds this repository by itself,
+    <p>Download <a href="pool/main/c/cinch/cinch_2.0.0_amd64.deb">the latest .deb</a> and install it with
+    <code>sudo apt install ./cinch_*_amd64.deb</code>. The package adds this repository by itself,
     so you still get updates.</p>
   </div>
 

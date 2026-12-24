@@ -52,3 +52,31 @@ Description: drag-and-drop batch video encoder
  Installing this package adds the Cinch apt repository so that updates
  arrive through the normal system updates.
 
+Package: cinch
+Architecture: amd64
+Version: 2.0.0
+Priority: optional
+Section: video
+Maintainer: Libre Life <364239721+librelifecode@users.noreply.github.com>
+Installed-Size: 11064
+Depends: libc6 (>= 2.36), libfontconfig1 (>= 2.12.6), libfreetype6 (>= 2.2.1), libgcc-s1 (>= 4.2), libharfbuzz0b (>= 0.9.38), libwayland-client0 (>= 1.20.0), libxcb1 (>= 1.12), libxkbcommon0 (>= 0.8.0), libvulkan1, mesa-vulkan-drivers | vulkan-icd, ffmpeg, zenity, xdg-utils
+Suggests: nvidia-driver
+Filename: pool/main/c/cinch/cinch_2.0.0_amd64.deb
+Size: 3291412
+MD5sum: b560628c9e259957aa2191c009b20b4d
+SHA1: 407820b9c0c976c66a11fb11ad5d12611b064a97
+SHA256: 979d00a5e7ce15dd678b710da5154d6510da1424e91fe60616e577633eac87b0
+SHA512: 17fb26d40b3bd94cb23d95597e80d59f07551915000124cc1fb6143bb24ee4544fe1b9e38adf90756a9341756287e0f05b66e65a17334e9bf36919e6cbc75283
+Homepage: https://github.com/Squeeb-Software/cinch
+Description: drag-and-drop batch video encoder
+ Cinch batch-encodes videos with ffmpeg. Drop files or folders on the
+ window, pick a preset, and it works through the queue.
+ .
+ H.264, HEVC and AV1 are encoded on an NVIDIA GPU (NVENC) when one is
+ available; AV1 and VP9 can also be encoded on the CPU (av1enc, SVT-AV1,
+ libvpx).
+ Output to MP4, MKV, WebM or MOV, keeping audio and subtitle tracks.
+ .
+ Installing this package adds the Cinch apt repository so that updates
+ arrive through the normal system updates.
+
