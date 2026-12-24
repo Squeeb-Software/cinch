@@ -162,8 +162,8 @@ pub fn Queue.not_started(mut q: Queue, id: u64) needs { std.sys.Fs } {
     if q.find(id) is .Some(i) { q.jobs[i].not_started() }
 }
 
-pub fn Queue.check_stalls(mut q: Queue) needs { std.sys.Fs } {
-    for i in 0..q.jobs.len() { q.jobs[i].check_stall(mut q.shared) }
+pub fn Queue.check_progress(mut q: Queue) needs { std.sys.Fs } {
+    for i in 0..q.jobs.len() { q.jobs[i].check_progress(mut q.shared) }
 }
 
 pub fn Queue.requeue(mut q: Queue, ids: Set<u64>) {

@@ -21,6 +21,10 @@ pub struct MediaInfo {
     pub width: u64 = 0
     pub height: u64 = 0
     pub pix_fmt: str = ""
+    /// How the colours are meant, in ffmpeg's words; empty when the file doesn't say.
+    pub primaries: str = ""
+    pub transfer: str = ""
+    pub matrix: str = ""
     /// Width of one pixel relative to its height.
     pub pixel_aspect: f64 = 1.0
     pub rotation: i64 = 0
@@ -89,6 +93,9 @@ pub fn parse_probe(json: str) -> MediaInfo fails { std.json.Bad } {
                 info.width = (positive_of(s, "width") ?? 0.0).to_u64()
                 info.height = (positive_of(s, "height") ?? 0.0).to_u64()
                 info.pix_fmt = text_of(s, "pix_fmt")
+                info.primaries = text_of(s, "color_primaries")
+                info.transfer = text_of(s, "color_transfer")
+                info.matrix = text_of(s, "color_space")
                 info.pixel_aspect = aspect_of(text_of(s, "sample_aspect_ratio"))
                 info.rotation = rotation_of(s)
                 if info.duration is .None { info.duration = number_of(s, "duration") }

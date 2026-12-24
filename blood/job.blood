@@ -46,6 +46,8 @@ pub struct Job {
     priv err: Vec<u8> = []
     priv last_advance: u64 = 0
     priv last_out_time: i64 = -1
+    /// Bytes of output so far.
+    priv written: u64 = 0
     priv hw_decode_failed: bool = false
 }
 
@@ -56,6 +58,8 @@ pub struct Shared {
     pub no_hw_decode: Vec<str> = []
     pub now: u64 = 0
     pub temp_dir: str = "/tmp"
+    /// The av1enc program.
+    pub av1enc: str = "av1enc"
 }
 
 pub fn Job.new(id: u64, src: str) -> Job { Job { id, src: src.clone() } }
@@ -141,6 +145,7 @@ fn Job.run_pass(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
     j.err = []
     j.last_advance = sh.now
     j.last_out_time = -1
+    j.written = 0
     j.hw_decode_failed = false
     let passlog = ""
     if !(j.pass is .Single) {
@@ -156,6 +161,12 @@ fn Job.run_pass(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
         j.log.push("-- two-pass encode: pass ${if j.pass is .First { "1" } else { "2" }} of 2 --")
     }
     let .Some(info) = j.info else { return }
+    if j.opts.vcodec is .Av1enc {
+        let command = av1enc_command(sh.av1enc, j.src, j.part(), info, j.opts, j.strategy)
+        j.log.push("$$ $command")
+        sh.effects.push(.Start { id: j.id, argv: pipeline(command) })
+        return
+    }
     let args = ffmpeg_args(j.src, j.part(), info, j.opts, j.strategy, j.pass, passlog)
     j.log.push("$$ ffmpeg ${std.text.join(args, " ")}")
     // SVT-AV1 prints a page of settings unless told to report errors only.
@@ -165,8 +176,33 @@ fn Job.run_pass(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
     sh.effects.push(.Start { id: j.id, argv })
 }
 
-/// Call now and then: gives up on a GPU decode that has hung.
-pub fn Job.check_stall(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
+/// The size in bytes at which an encode is too big to keep. Only av1enc needs this: the others are
+/// told a bitrate to stay under. At its lowest quality the file is kept whatever its size.
+fn Job.size_limit(j: Job) -> u64 needs { std.sys.Fs } {
+    let capped = j.opts.vcodec is .Av1enc && j.opts.no_bigger && j.opts.quality < Codec.Av1enc.spec().qmax
+    if capped { file_size(j.src) } else { std.u64.MAX }
+}
+
+/// Starts an encode that came out too big again, with a quality that should fit.
+fn Job.go_smaller(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
+    let expected = j.written.to_f64() / std.f64.max(j.progress, 0.01)
+    let times = std.f64.max(expected / std.f64.max(file_size(j.src).to_f64(), 1.0), 1.0)
+    // Halving the size takes about 40 steps of quality.
+    let steps = std.num.clamp((std.f64.log2(times) * 40.0).to_u64() + 5, 10, 60)
+    j.opts.quality = std.num.min(j.opts.quality + steps, Codec.Av1enc.spec().qmax)
+    j.log.push("-- bigger than the source, starting again with quality ${j.opts.quality} --")
+    j.remove_leftovers()
+    j.run_pass(mut sh)
+}
+
+/// Call now and then, but not between events of one process: gives up on an encode that is already
+/// too big and on a GPU decode that has hung.
+pub fn Job.check_progress(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
+    if j.state is .Running && j.written > j.size_limit() {
+        sh.effects.push(.Kill { id: j.id })
+        j.go_smaller(mut sh)
+        return
+    }
     if !(j.state is .Running) || !j.strategy.uses_gpu_decode() { return }
     let limit = if j.opts.vcodec.spec().kind is .Cpu { STALL_SECONDS_CPU_ENCODER } else { STALL_SECONDS }
     if sh.now - j.last_advance <= limit * 1_000_000_000 { return }
@@ -239,6 +275,7 @@ fn Job.read_progress(mut j: Job, now: u64) {
                     }
                 }
             }
+            "total_size" => { j.written = std.num.parse_u64(value) ?? j.written }
             "speed" => {
                 if value.is_empty() || value == "N/A" { continue }
                 j.speed = value.clone()
@@ -258,6 +295,11 @@ fn Job.encode_done(mut j: Job, code: i64, mut sh: Shared) needs { std.sys.Fs } {
     if code == 0 && j.pass is .First {
         j.pass = .Second
         j.run_pass(mut sh)
+        return
+    }
+    if code == 0 && file_size(j.part()) > j.size_limit() {
+        j.written = file_size(j.part())
+        j.go_smaller(mut sh)
         return
     }
     if code == 0 && file_size(j.part()) > 0 {
@@ -290,8 +332,17 @@ fn Job.encode_done(mut j: Job, code: i64, mut sh: Shared) needs { std.sys.Fs } {
         return
     }
     let reason = "ffmpeg exited with code $code"
+    // Of av1enc and the two ffmpegs, the first to complain is the one that failed; the others only
+    // miss their input or output.
+    let first = j.opts.vcodec is .Av1enc
+    let found = false
     for line in j.log {
-        if !is_note(line) { reason = line.clone() }
+        if is_note(line) {
+            found = false
+        } else if !found || !first {
+            reason = line.clone()
+            found = true
+        }
     }
     j.fail_with(reason)
 }

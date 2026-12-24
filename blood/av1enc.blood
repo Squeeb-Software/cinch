@@ -1,0 +1,133 @@
+/// av1enc (https://github.com/librelifecode/av1enc), an AV1 encoder that ffmpeg doesn't have. It
+/// turns raw video into bare AV1, so one ffmpeg decodes the source for it and another puts the
+/// result in its container along with the sound and subtitles.
+namespace cinch
+
+/// The sizes it takes.
+const AV1ENC_SMALLEST: u64 = 16
+const AV1ENC_MAX_WIDTH: u64 = 4096
+const AV1ENC_MAX_HEIGHT: u64 = 8704
+
+/// Finds av1enc beside Cinch itself or on `PATH`. `run_briefly` has to agree that it works.
+pub fn find_av1enc() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    // The three programs run as a pipeline, and bash can say whether all of them succeeded.
+    let _ = (try run_briefly(["bash", "--version"], 20)).ok() ?? return .None
+    let places: Vec<str> = []
+    if (try std.path.resolve("/proc/self/exe")).ok() is .Some(cinch) {
+        places.push(std.path.join(folder_of(cinch), "av1enc"))
+    }
+    places.push("av1enc")
+    for program in places {
+        let out = run_briefly([program.clone(), "--version"], 20) catch { std.sys.IoError { .. } => continue }
+        if !out.timed_out && out.stdout.starts_with("av1enc ") { return .Some(program.clone()) }
+    }
+    .None
+}
+
+/// Why av1enc can't make video of this size, if it can't.
+fn av1enc_problem(w: u64, h: u64) -> Option<str> {
+    // Nothing is known about a size of 0.
+    if w == 0 || h == 0 { return .None }
+    if w < AV1ENC_SMALLEST || h < AV1ENC_SMALLEST { return .Some("av1enc can't make video smaller than 16×16") }
+    if w <= AV1ENC_MAX_WIDTH && h <= AV1ENC_MAX_HEIGHT { return .None }
+    .Some("av1enc can't make $w×$h video (at most $AV1ENC_MAX_WIDTH×$AV1ENC_MAX_HEIGHT) – lower the max resolution or use another codec")
+}
+
+/// `s` as one word of a shell command.
+pub fn shell_word(s: str) -> str {
+    let plain = !s.is_empty()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+        if !letter && !(c is '-' | '_' | '.' | '/' | ':' | '=' | ',' | '+' | '%' | '@') { plain = false }
+    }
+    if plain { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
+}
+
+fn shell_command(argv: Vec<str>) -> str { std.text.join(argv.map { a => shell_word(a) }, " ") }
+
+/// The shell command for one attempt at a file. Raw video and av1enc's output carry only pixels
+/// and frame rate, so the second ffmpeg gets everything else from the source again.
+pub fn av1enc_command(program: str, src: str, dst: str, info: MediaInfo, opts: Opts, strategy: Strategy) -> str {
+    let decode: Vec<str> = []
+    add(mut decode, ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error"])
+    add_source(mut decode, src, strategy)
+    // av1enc refuses video marked as interlaced. Like the other encoders here, it gets it as it is.
+    let filter = "${video_filter(info, opts, strategy, "yuv420p")},setfield=prog"
+    add(mut decode, ["-map", "0:V:0", "-vf", filter, "-f", "yuv4mpegpipe", "-"])
+
+    let encode: Vec<str> = [program.clone()]
+    add(mut encode, ["-q", "${opts.quality}", "-g", "240", "-", "-"])
+
+    let mux: Vec<str> = []
+    add(mut mux, ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1"])
+    add(mut mux, ["-nostats", "-f", "ivf", "-i", "pipe:0"])
+    option(mut mux, "-i", src)
+    add(mut mux, ["-map", "0:v:0"])
+    map_tracks(mut mux, info, opts, "1")
+    add(mut mux, ["-c:v", "copy"])
+    let colours: Vec<str> = []
+    if primaries_code(info.primaries) is .Some(n) { colours.push("color_primaries=$n") }
+    if transfer_code(info.transfer) is .Some(n) { colours.push("transfer_characteristics=$n") }
+    if matrix_code(info.matrix) is .Some(n) { colours.push("matrix_coefficients=$n") }
+    if !colours.is_empty() { option(mut mux, "-bsf:v", "av1_metadata=${std.text.join(colours, ":")}") }
+    if info.pixel_aspect != 1.0 && info.width > 0 && info.height > 0 {
+        let shape = info.width.to_f64() * info.pixel_aspect / info.height.to_f64()
+        if std.i64.abs(info.rotation) % 180 == 90 { shape = 1.0 / shape }
+        option(mut mux, "-aspect:v", std.text.fmt_f64_fixed_ties_even(shape, 6))
+    }
+    add_tracks(mut mux, info, opts, "1")
+    mux.push(dst.clone())
+    "${shell_command(decode)} | ${shell_command(encode)} | ${shell_command(mux)}"
+}
+
+// The numbers AV1 has for ffmpeg's colour names (ISO/IEC 23091-2). `None` leaves them unset.
+fn primaries_code(name: str) -> Option<u64> {
+    match name {
+        "bt709" => .Some(1)
+        "bt470m" => .Some(4)
+        "bt470bg" => .Some(5)
+        "smpte170m" => .Some(6)
+        "smpte240m" => .Some(7)
+        "film" => .Some(8)
+        "bt2020" => .Some(9)
+        "smpte428" => .Some(10)
+        "smpte431" => .Some(11)
+        "smpte432" => .Some(12)
+        _ => .None
+    }
+}
+
+fn transfer_code(name: str) -> Option<u64> {
+    match name {
+        "bt709" => .Some(1)
+        "bt470m" => .Some(4)
+        "bt470bg" => .Some(5)
+        "smpte170m" => .Some(6)
+        "smpte240m" => .Some(7)
+        "linear" => .Some(8)
+        "iec61966-2-4" => .Some(11)
+        "bt1361e" => .Some(12)
+        "iec61966-2-1" => .Some(13)
+        "bt2020-10" => .Some(14)
+        "bt2020-12" => .Some(15)
+        "smpte2084" => .Some(16)
+        "smpte428" => .Some(17)
+        "arib-std-b67" => .Some(18)
+        _ => .None
+    }
+}
+
+/// RGB (`gbr`) isn't here: the video is always converted to YUV.
+fn matrix_code(name: str) -> Option<u64> {
+    match name {
+        "bt709" => .Some(1)
+        "fcc" => .Some(4)
+        "bt470bg" => .Some(5)
+        "smpte170m" => .Some(6)
+        "smpte240m" => .Some(7)
+        "bt2020nc" => .Some(9)
+        "bt2020c" => .Some(10)
+        _ => .None
+    }
+}

@@ -13,7 +13,7 @@ fn asked(mut q: Queue) -> str {
     for e in q.take_effects() {
         words.push(match e {
             .Kill { .. } => "kill"
-            .Start { argv, .. } => if argv[0] == "env" { "ffmpeg" } else { argv[0].clone() }
+            .Start { argv, .. } => if argv[0] == "env" { "ffmpeg" } else if argv[0] == "bash" { "av1enc" } else { argv[0].clone() }
         })
     }
     std.text.join(words, " ")
@@ -112,10 +112,10 @@ test "a hung GPU decode is killed and retried; a stopped file goes back in the q
         q.hear(1, exit(0))
         let _ = asked(mut q)
         q.shared.now = 60_000_000_000
-        q.check_stalls()
+        q.check_progress()
         assert asked(mut q) == ""
         q.shared.now += 1
-        q.check_stalls()
+        q.check_progress()
         assert asked(mut q) == "kill ffmpeg"
         assert q.jobs[0].status() == "Encoding (GPU+CPU)"
 
@@ -124,6 +124,64 @@ test "a hung GPU decode is killed and retried; a stopped file goes back in the q
         assert asked(mut q) == "kill"
         assert q.jobs[0].state == .Queued
         assert !is_file(std.path.join(tmp.path(), "a.mp4.part"))
+    }
+}
+
+test "av1enc starts again when the file gets bigger than the source" {
+    provide { std.sys.Host, Access } {
+        let tmp = std.r#test.TempDir.with_prefix("cinch-test-")?
+        defer tmp.close_quiet()
+        let q = queue_of(tmp.path(), ["a.mkv"])?
+        let part = std.path.join(tmp.path(), "a.webm.part")
+        let opts = Opts { container: .Webm, vcodec: .Av1enc, quality: 140 }
+        let _ = q.pump(Prefs { opts })
+        q.hear(1, out(PROBE))
+        q.hear(1, exit(0))
+        assert asked(mut q) == "ffprobe av1enc"
+        assert q.jobs[0].status() == "Encoding (GPU decode, CPU encode)"
+        // The source has 10 bytes. At half way this one is heading for twice that, so one halving.
+        q.hear(1, out("total_size=10\nout_time_us=50000000\n"))
+        q.check_progress()
+        assert asked(mut q) == ""
+        q.hear(1, out("out_time_us=60000000\ntotal_size=12\n"))
+        q.check_progress()
+        assert asked(mut q) == "kill av1enc"
+        assert q.jobs[0].opts.quality == 185 && q.jobs[0].progress == 0.0
+        // Only the finished file shows that this one is too big.
+        write(part, "0123456789+")?
+        q.hear(1, exit(0))
+        assert asked(mut q) == "av1enc" && q.jobs[0].opts.quality > 185
+        assert !is_file(part)
+        write(part, "01234")?
+        q.hear(1, exit(0))
+        assert q.jobs[0].state == .Done && q.jobs[0].message == "5 B (50% of original)"
+
+        // Without the limit, or with no lower quality left, the file is kept.
+        for o in [Opts { no_bigger: false, ..opts }, Opts { quality: 255, ..opts }] {
+            q.jobs[0].start(std.path.join(tmp.path(), "a.webm"), o, mut q.shared)
+            q.hear(1, out(PROBE))
+            q.hear(1, exit(0))
+            write(part, "0123456789+")?
+            q.hear(1, exit(0))
+            assert q.jobs[0].state == .Done
+        }
+    }
+}
+
+test "when av1enc's pipeline breaks, the first complaint is the reason" {
+    provide { std.sys.Host, Access } {
+        let tmp = std.r#test.TempDir.with_prefix("cinch-test-")?
+        defer tmp.close_quiet()
+        let q = queue_of(tmp.path(), ["a.mkv"])?
+        let _ = q.pump(Prefs { opts: Opts { container: .Mkv, vcodec: .Av1enc } })
+        q.hear(1, out(PROBE))
+        q.hear(1, exit(0))
+        q.hear(1, err("no GPU today\n"))
+        q.hear(1, exit(1))
+        assert asked(mut q) == "ffprobe av1enc av1enc"
+        q.hear(1, err("a.mkv: broken\nav1enc: can't encode -: it is not Y4M\npipe:0: End of file\n"))
+        q.hear(1, exit(1))
+        assert q.jobs[0].message == "a.mkv: broken"
     }
 }
 
@@ -216,4 +274,38 @@ test "times, sizes and usage" {
 test "dropped files come as percent-encoded addresses" {
     let paths = paths_from_uris("# note\r\nfile:///home/a%20b/%C3%A9.mkv\r\nfile://localhost/x.mp4\r\nhttps://e.com/y.mp4\r\n")
     assert paths == ["/home/a b/é.mkv", "/x.mp4"]
+}
+
+/// Waits until `n` of the test's processes are running.
+fn wait_for_sleepers(n: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let found = ""
+    for _ in 0..300 {
+        found = run_briefly(["pgrep", "-fc", "^sleep 9876[123]$$"], 5)?.stdout.trim().clone()
+        if found == n { return }
+    }
+    assert found == n
+}
+
+test "killing an encode stops every program in its pipeline" {
+    provide { std.sys.Host } {
+        let p = Procs.new()
+        defer p.close()
+        p.start(.Job { id: 1 }, pipeline("sleep 98761 | sleep 98762 | sleep 98763"))?
+        wait_for_sleepers("3")?
+        p.kill(.Job { id: 1 })
+        wait_for_sleepers("0")?
+
+        // A failure anywhere counts, and nothing else is printed.
+        let cases: [(str, i64); 3] = [("true | true", 0), ("(exit 3) | true", 3), ("true | (exit 4)", 4)]
+        for (command, code) in cases {
+            p.start(.Job { id: 2 }, pipeline(command))?
+            let ended: Option<i64> = .None
+            while ended is .None {
+                for e in p.poll() {
+                    if e.news is .Exit { code: c } { ended = .Some(c) } else { assert false }
+                }
+            }
+            assert ended == .Some(code)
+        }
+    }
 }

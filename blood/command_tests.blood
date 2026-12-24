@@ -45,3 +45,30 @@ test "cover art is not the video" {
     let info = parse_probe("{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"mjpeg\",\"disposition\":{\"attached_pic\":1}}]}")?
     assert !info.has_video
 }
+
+test "av1enc runs between two ffmpegs, and the second gets the rest from the source" {
+    let info = MediaInfo {
+        has_video: true, vcodec: "h264", width: 1440, height: 1080, pixel_aspect: 4.0 / 3.0
+        primaries: "bt709", transfer: "bt709", matrix: "bt709"
+        audio: [AudioStream { codec: "aac", channels: 2, bps: .None }]
+        sub_codecs: ["subrip"]
+    }
+    let opts = Opts { container: .Webm, vcodec: .Av1enc, quality: 140 }
+    let got = av1enc_command("av1enc", "/in/it's é.mkv", "/out/a.part", info, opts, .Hybrid)
+    let parts = got.split(" | ")
+    assert parts.len() == 3
+    assert parts[0] == "ffmpeg -hide_banner -nostdin -loglevel error -hwaccel cuda -xerror -i '/in/it'\\''s é.mkv' -map 0:V:0 -vf 'scale=w=trunc(iw/2)*2:h=trunc(ih/2)*2,format=yuv420p,setfield=prog' -f yuv4mpegpipe -"
+    assert parts[1] == "av1enc -q 140 -g 240 - -"
+    assert parts[2] == "ffmpeg -hide_banner -nostdin -y -loglevel error -progress pipe:1 -nostats -f ivf -i pipe:0 -i '/in/it'\\''s é.mkv' -map 0:v:0 -map '1:a?' -map 1:s:0 -c:v copy -bsf:v av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1 -aspect:v 1.777778 -c:a:0 libopus -b:a:0 128000 -ac 2 -c:s:0 webvtt -dn -map_metadata 1 -map_chapters 1 -f webm /out/a.part"
+}
+
+test "av1enc's largest picture counts after turning and scaling" {
+    let wide = MediaInfo { width: 7680, height: 4320 }
+    let opts = Opts { container: .Mkv, vcodec: .Av1enc }
+    assert incompatibility(wide, opts) is .Some(why) && why.contains("7680×4320")
+    assert incompatibility(wide, Opts { max_height: 2160, ..opts }) is .None
+    assert incompatibility(wide, Opts { vcodec: .SvtAv1, ..opts }) is .None
+    // Taller than wide is fine.
+    assert incompatibility(MediaInfo { width: 7680, height: 4000, rotation: 90 }, opts) is .None
+    assert incompatibility(MediaInfo {}, opts) is .None
+}

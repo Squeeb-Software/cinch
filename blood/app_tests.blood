@@ -39,3 +39,28 @@ test "changing a preset's settings makes them custom, and picking it brings them
         assert !a.opts().two_pass
     }
 }
+
+test "av1enc is the AV1 encoder unless another is chosen" {
+    provide { std.sys.Host, Access } {
+        let all = app_with(CODECS)
+        all.update(.PickContainer { c: .Webm })
+        assert all.prefs.opts.vcodec == .Av1enc && all.prefs.opts.quality == 140
+        assert all.preset() is .Some(p) && p.name == "WebM · AV1 – small and fast (CPU)"
+        // It has one speed, so the speed doesn't make the settings custom.
+        all.update(.PickSpeed { speed: 4 })
+        assert all.preset() is .Some(_)
+        for other in [Codec.Av1Nvenc, Codec.SvtAv1] {
+            all.update(.PickCodec { c: other })
+            assert all.prefs.opts.vcodec == other
+        }
+        // A file keeps the codec it was saved with.
+        let saved = opts_from_json(all.opts().to_json())
+        assert saved is .Some(o) && o.vcodec == .SvtAv1
+
+        // Without av1enc, the others take over.
+        let without = app_with([.SvtAv1, .Vp9])
+        without.update(.PickContainer { c: .Webm })
+        assert without.prefs.opts.vcodec == .SvtAv1
+        assert without.presets().all { p => p.opts.vcodec != .Av1enc }
+    }
+}

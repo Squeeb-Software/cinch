@@ -89,8 +89,25 @@ pub fn video_bitrate_cap(info: MediaInfo, opts: Opts) -> Option<u64> {
     .Some(std.f64.max(150_000.0, total * 0.97 - audio).to_u64())
 }
 
+/// Width and height as shown, after turning rotated video and scaling it down.
+fn output_size(info: MediaInfo, opts: Opts) -> (u64, u64) {
+    let turned = std.i64.abs(info.rotation) % 180 == 90
+    let w = if turned { info.height } else { info.width }
+    let h = if turned { info.width } else { info.height }
+    let short = std.num.min(w, h)
+    if opts.max_height > 0 && short > opts.max_height {
+        w = w * opts.max_height / short
+        h = h * opts.max_height / short
+    }
+    (w / 2 * 2, h / 2 * 2)
+}
+
 /// Why this file can't be made with these settings, if it can't.
 pub fn incompatibility(info: MediaInfo, opts: Opts) -> Option<str> {
+    if opts.vcodec is .Av1enc {
+        let (w, h) = output_size(info, opts)
+        return av1enc_problem(w, h)
+    }
     if !(opts.vcodec is .Remux) || opts.container.copies_video(info.vcodec) { return .None }
     let label = opts.container.spec().label
     .Some("Can't remux ${info.vcodec} video into $label – use MKV or a re-encoding preset")
@@ -218,8 +235,65 @@ fn add_encoder(mut args: Vec<str>, info: MediaInfo, opts: Opts, ten_bit: bool) {
             if opts.speed >= 3 { add(mut args, ["-mpv_flags", "+mv0", "-last_pred", "2"]) }
             if opts.speed >= 4 { add(mut args, ["-precmp", "2", "-dia_size", "2", "-pre_dia_size", "2"]) }
         }
-        .Remux => {}
+        // av1enc runs outside ffmpeg: see av1enc_command.
+        .Av1enc | .Remux => {}
     }
+}
+
+/// The source, and how it's decoded.
+fn add_source(mut args: Vec<str>, src: str, strategy: Strategy) {
+    match strategy {
+        .Gpu => add(mut args, ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"])
+        .Hybrid => add(mut args, ["-hwaccel", "cuda"])
+        .Cpu => {}
+    }
+    // Without this, a GPU that can't decode the source (AV1 on an RTX 20xx, say) makes ffmpeg
+    // reject every frame and never exit.
+    if strategy.uses_gpu_decode() { add(mut args, ["-xerror"]) }
+    option(mut args, "-i", src)
+}
+
+/// Whether fonts for styled (ASS) subtitles come along.
+fn keeps_fonts(info: MediaInfo, opts: Opts) -> bool { opts.container is .Mkv && opts.subs && info.has_attachments }
+
+/// Picks everything but the video from ffmpeg's input number `input`.
+fn map_tracks(mut args: Vec<str>, info: MediaInfo, opts: Opts, input: str) {
+    if !(opts.audio is .Off) { add(mut args, ["-map", "$input:a?"]) }
+    for s in subtitle_plan(info, opts) { add(mut args, ["-map", "$input:s:${s.index}"]) }
+    if keeps_fonts(info, opts) { add(mut args, ["-map", "$input:t?"]) }
+}
+
+/// What becomes of everything but the video, and the container it goes in.
+fn add_tracks(mut args: Vec<str>, info: MediaInfo, opts: Opts, input: str) {
+    let container = opts.container
+    let stereo = opts.audio is .Stereo
+    let audio = audio_plan(info, opts)
+    for i in 0..audio.len() {
+        let codec = audio[i].codec.clone()
+        option(mut args, "-c:a:$i", codec)
+        if codec == "ac3" {
+            // DVD audio is always 48 kHz, and AC-3 tops out at 5.1.
+            add(mut args, ["-ar:a:$i", "48000"])
+            if !stereo && info.audio[i].channels > 6 { add(mut args, ["-ac:a:$i", "6"]) }
+        }
+        if audio[i].bitrate > 0 {
+            add(mut args, ["-b:a:$i", "${audio[i].bitrate}"])
+            // libopus rejects some layouts, such as "5.1(side)", unless they're normalised.
+            if codec == "libopus" && !stereo {
+                add(mut args, ["-filter:a:$i", "aformat=channel_layouts=7.1|5.1|stereo|mono"])
+            }
+        }
+    }
+    if stereo && info.audio.len() > 0 { add(mut args, ["-ac", "2"]) }
+
+    let subs = subtitle_plan(info, opts)
+    for j in 0..subs.len() { option(mut args, "-c:s:$j", subs[j].codec) }
+    if subs.is_empty() { add(mut args, ["-sn"]) }
+    if keeps_fonts(info, opts) { add(mut args, ["-c:t", "copy"]) }
+    add(mut args, ["-dn", "-map_metadata", input.clone()])
+    if !(container is .Dvd) { add(mut args, ["-map_chapters", input.clone()]) }
+    if container is .Mp4 | .Mov { add(mut args, ["-movflags", "+faststart"]) }
+    option(mut args, "-f", container.spec().fmt)
 }
 
 /// The ffmpeg arguments for one attempt at a file. `passlog` is where a two-pass encode keeps
@@ -240,22 +314,9 @@ pub fn ffmpeg_args(
 
     let args: Vec<str> = []
     add(mut args, ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"])
-    match strategy {
-        .Gpu => add(mut args, ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"])
-        .Hybrid => add(mut args, ["-hwaccel", "cuda"])
-        .Cpu => {}
-    }
-    // Without this, a GPU that can't decode the source (AV1 on an RTX 20xx, say) makes ffmpeg
-    // reject every frame and never exit.
-    if strategy.uses_gpu_decode() { add(mut args, ["-xerror"]) }
-    option(mut args, "-i", src)
+    add_source(mut args, src, strategy)
     option(mut args, "-map", "0:V:0")
-    if !(opts.audio is .Off) && !first { add(mut args, ["-map", "0:a?"]) }
-    let subs = if first { [] } else { subtitle_plan(info, opts) }
-    for s in subs { add(mut args, ["-map", "0:s:${s.index}"]) }
-    let attachments = container is .Mkv && opts.subs && info.has_attachments && !first
-    // Fonts for styled (ASS) subtitles.
-    if attachments { add(mut args, ["-map", "0:t?"]) }
+    if !first { map_tracks(mut args, info, opts, "0") }
 
     if spec.kind is .Remux {
         add(mut args, ["-c:v", "copy"])
@@ -282,33 +343,7 @@ pub fn ffmpeg_args(
         return args
     }
 
-    let stereo = opts.audio is .Stereo
-    let audio = audio_plan(info, opts)
-    for i in 0..audio.len() {
-        let codec = audio[i].codec.clone()
-        option(mut args, "-c:a:$i", codec)
-        if codec == "ac3" {
-            // DVD audio is always 48 kHz, and AC-3 tops out at 5.1.
-            add(mut args, ["-ar:a:$i", "48000"])
-            if !stereo && info.audio[i].channels > 6 { add(mut args, ["-ac:a:$i", "6"]) }
-        }
-        if audio[i].bitrate > 0 {
-            add(mut args, ["-b:a:$i", "${audio[i].bitrate}"])
-            // libopus rejects some layouts, such as "5.1(side)", unless they're normalised.
-            if codec == "libopus" && !stereo {
-                add(mut args, ["-filter:a:$i", "aformat=channel_layouts=7.1|5.1|stereo|mono"])
-            }
-        }
-    }
-    if stereo && info.audio.len() > 0 { add(mut args, ["-ac", "2"]) }
-
-    for j in 0..subs.len() { option(mut args, "-c:s:$j", subs[j].codec) }
-    if subs.is_empty() { add(mut args, ["-sn"]) }
-    if attachments { add(mut args, ["-c:t", "copy"]) }
-    add(mut args, ["-dn", "-map_metadata", "0"])
-    if !(container is .Dvd) { add(mut args, ["-map_chapters", "0"]) }
-    if container is .Mp4 | .Mov { add(mut args, ["-movflags", "+faststart"]) }
-    option(mut args, "-f", container.spec().fmt)
+    add_tracks(mut args, info, opts, "0")
     args.push(dst.clone())
     args
 }

@@ -154,7 +154,7 @@ fn show(mut a: App) -> bool needs { std.sys.Host, Access, Xcb, std.Unsafe, ui.Wi
             }
             r.invalidate_all()
         }
-        a.queue.check_stalls()
+        a.queue.check_progress()
         // What changes here comes after the window was drawn, so it has to be drawn again.
         if hear_processes(mut a, mut procs, mut answer, mut gpu) { r.invalidate_all() }
         if run_asks(mut a, mut procs) { r.invalidate_all() }

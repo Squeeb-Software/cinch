@@ -48,6 +48,16 @@ fn Procs.find(p: Procs, owner: Owner) -> Option<u64> {
 
 pub fn Procs.has(p: Procs, owner: Owner) -> bool { p.find(owner) is .Some(_) }
 
+const PIPELINE_SHELL: str = "bash"
+
+/// Runs a shell pipeline, which fails if any of its programs does. It ends with Cinch, even if
+/// Cinch is killed.
+pub fn pipeline(command: str) -> Vec<str> {
+    let watch = "while kill -0 $$PPID; do sleep 1; done; kill -KILL 0"
+    let script = "{ $watch; } >/dev/null 2>&1 & watcher=$$!; $command; status=$$?; kill $$watcher; exit $$status"
+    [PIPELINE_SHELL.clone(), "-o", "pipefail", "-c", script]
+}
+
 /// Starts `argv[0]`, looked up on `PATH`.
 pub fn Procs.start(mut p: Procs, owner: Owner, argv: [str])
     needs { std.sys.Process } fails { std.sys.IoError } {
@@ -55,7 +65,9 @@ pub fn Procs.start(mut p: Procs, owner: Owner, argv: [str])
     for a in argv[1..] { std.sys.arg(mut cmd, a) }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null
-        own_group: false
+        // The programs of a pipeline have to be killed together. Anything else stays in Cinch's
+        // group, so Ctrl+C in a terminal reaches it.
+        own_group: argv[0] == PIPELINE_SHELL
         ..std.sys.SpawnOptions.piped()
     })?
     p.items.push_linear(Running { owner, child })

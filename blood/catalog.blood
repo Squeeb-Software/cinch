@@ -8,7 +8,7 @@ pub const VERSION: str = "1.1.0"
 pub enum Container { Mp4, Mkv, Webm, Mov, Dvd }
 
 @derive(Copy, Eq, Show)
-pub enum Codec { H264Nvenc, HevcNvenc, Av1Nvenc, SvtAv1, Vp9, Mpeg2Ntsc, Mpeg2Pal, Remux }
+pub enum Codec { H264Nvenc, HevcNvenc, Av1enc, Av1Nvenc, SvtAv1, Vp9, Mpeg2Ntsc, Mpeg2Pal, Remux }
 
 /// Where the video is encoded.
 @derive(Copy, Eq, Show)
@@ -52,7 +52,7 @@ pub struct ContainerSpec {
 
 /// `q` is the default quality; `qmin`, `qmax` and `qstep` are its scale.
 pub struct CodecSpec {
-    /// The name in settings files; also ffmpeg's encoder name, except for MPEG-2 and remuxing.
+    /// The name in settings files; also ffmpeg's encoder name, except for av1enc, MPEG-2 and remuxing.
     pub id: str
     pub label: str
     pub kind: Kind
@@ -62,11 +62,15 @@ pub struct CodecSpec {
     pub qstep: u64 = 1
     pub ten_bit: bool = false
     pub two_pass: TwoPass = .No
+    /// Whether it can trade time for size.
+    pub speeds: bool = true
     pub dvd: Dvd = .No
 }
 
 pub const CONTAINERS: [Container; 5] = [.Mp4, .Mkv, .Webm, .Mov, .Dvd]
-pub const CODECS: [Codec; 8] = [.H264Nvenc, .HevcNvenc, .Av1Nvenc, .SvtAv1, .Vp9, .Mpeg2Ntsc, .Mpeg2Pal, .Remux]
+/// In the order they're offered. The first that fits a container is its default, so av1enc comes
+/// before the other AV1 encoders.
+pub const CODECS: [Codec; 9] = [.H264Nvenc, .HevcNvenc, .Av1enc, .Av1Nvenc, .SvtAv1, .Vp9, .Mpeg2Ntsc, .Mpeg2Pal, .Remux]
 pub const AUDIO_MODES: [AudioMode; 4] = [.Stereo, .Keep, .Copy, .Off]
 pub const SPEEDS: [str; 5] = ["Fastest", "Fast", "Balanced", "Slow", "Slowest"]
 pub const HEIGHTS: [u64; 6] = [0, 2160, 1440, 1080, 720, 480]
@@ -125,7 +129,7 @@ pub fn Container.copies_video(c: Container, codec: str) -> bool {
 pub fn Container.takes(c: Container, codec: Codec) -> bool {
     match codec {
         .H264Nvenc | .HevcNvenc => c is .Mp4 | .Mkv | .Mov
-        .Av1Nvenc | .SvtAv1 | .Vp9 => c is .Mp4 | .Mkv | .Webm
+        .Av1enc | .Av1Nvenc | .SvtAv1 | .Vp9 => c is .Mp4 | .Mkv | .Webm
         .Mpeg2Ntsc | .Mpeg2Pal => c is .Dvd
         .Remux => true
     }
@@ -139,6 +143,9 @@ pub fn Codec.spec(c: Codec) -> CodecSpec {
         .HevcNvenc => CodecSpec {
             id: "hevc_nvenc", label: "HEVC / H.265 · NVIDIA GPU", kind: .Nvenc, q: 26, qmax: 51
             ten_bit: true, two_pass: .Multipass
+        }
+        .Av1enc => CodecSpec {
+            id: "av1enc", label: "AV1 · CPU, fast (av1enc)", kind: .Cpu, q: 140, qmin: 1, qmax: 255, speeds: false
         }
         .Av1Nvenc => CodecSpec {
             id: "av1_nvenc", label: "AV1 · NVIDIA GPU", kind: .Nvenc, q: 30, qmax: 51
@@ -168,6 +175,7 @@ pub fn Codec.quality_hint(c: Codec) -> str {
     match c {
         .H264Nvenc | .HevcNvenc | .Av1Nvenc =>
             "CQ: lower = better & bigger. ~19–23 near-transparent, 26–30 smaller."
+        .Av1enc => "Quantiser: lower = better & bigger. ~100–120 high quality, 140–165 smaller. Always 8-bit."
         .SvtAv1 => "CRF: lower = better & bigger. ~24–30 high quality, 32–38 smaller."
         .Vp9 => "CRF: lower = better & bigger. ~28–33 high quality, 35–40 smaller."
         .Mpeg2Ntsc | .Mpeg2Pal => DVD_HINT
@@ -181,7 +189,7 @@ pub fn Codec.speed_arg(c: Codec, speed: u64) -> str {
         .H264Nvenc | .HevcNvenc | .Av1Nvenc => ["p1", "p3", "p5", "p6", "p7"]
         .SvtAv1 => ["12", "10", "8", "6", "4"]
         .Vp9 => ["5", "4", "3", "2", "1"]
-        .Mpeg2Ntsc | .Mpeg2Pal | .Remux => ["0", "1", "2", "3", "4"]
+        .Av1enc | .Mpeg2Ntsc | .Mpeg2Pal | .Remux => ["0", "1", "2", "3", "4"]
     }
     names[std.num.min(speed, 4)].clone()
 }
@@ -241,11 +249,13 @@ pub fn builtin_presets() -> Vec<Preset> {
     [
         preset("MP4 · H.264 – plays everywhere", Opts {}),
         preset("MP4 · HEVC – about half the size", Opts { vcodec: .HevcNvenc, quality: 26 }),
+        preset("MP4 · AV1 – small and fast (CPU)", Opts { vcodec: .Av1enc, quality: 140 }),
         preset("MP4 · AV1 – small, GPU", Opts { vcodec: .Av1Nvenc, quality: 30 }),
         preset("MP4 · 720p – small for sharing", Opts { quality: 26, max_height: 720, subs: false }),
         preset("MKV · HEVC – keeps all audio & subtitles", Opts {
             container: .Mkv, vcodec: .HevcNvenc, quality: 24, speed: 3, audio: .Copy
         }),
+        preset("WebM · AV1 – small and fast (CPU)", Opts { container: .Webm, vcodec: .Av1enc, quality: 140 }),
         preset("WebM · AV1 – smallest files (CPU)", Opts { container: .Webm, vcodec: .SvtAv1, quality: 32 }),
         preset("MKV · AV1 – archive, keeps everything (CPU)", Opts {
             container: .Mkv, vcodec: .SvtAv1, quality: 28, speed: 3, audio: .Copy
@@ -264,6 +274,7 @@ pub fn Opts.canonical(o: Opts) -> Opts {
     let spec = o.vcodec.spec()
     let c = o
     if spec.two_pass is .No { c.two_pass = false }
+    if !spec.speeds { c.speed = 0 }
     if !(spec.dvd is .No) { c.max_height = 0 }
     if spec.kind is .Remux {
         c.quality = 0

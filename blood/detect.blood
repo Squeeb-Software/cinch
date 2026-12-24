@@ -5,11 +5,13 @@ pub struct Encoders {
     pub usable: Vec<Codec>
     /// Why NVENC doesn't work, or empty.
     pub nvenc_problem: str
+    /// The av1enc program, or empty when there is none.
+    pub av1enc: str = ""
 }
 
 /// Asks ffmpeg what it was built with, then has every NVENC encoder encode a few black frames:
 /// being listed doesn't mean the graphics card has it.
-pub fn detect_encoders() -> Encoders needs { std.sys.Process } {
+pub fn detect_encoders() -> Encoders needs { std.sys.Process, std.sys.Fs } {
     let listing = try { run_briefly(["ffmpeg", "-hide_banner", "-encoders"], 20)?.stdout } catch {
         std.sys.IoError { .. } => return Encoders {
             usable: [.Remux]
@@ -19,12 +21,15 @@ pub fn detect_encoders() -> Encoders needs { std.sys.Process } {
     let usable: Vec<Codec> = []
     let problem = ""
     let h264 = false
+    let av1enc = find_av1enc() ?? ""
     for codec in CODECS {
         let spec = codec.spec()
         match spec.kind {
             .Remux => usable.push(codec)
             .Cpu => {
-                let works = if spec.dvd is .No {
+                let works = if codec is .Av1enc {
+                    !av1enc.is_empty()
+                } else if spec.dvd is .No {
                     listing.contains(" ${spec.id} ")
                 } else {
                     listing.contains(" mpeg2video ") && listing.contains(" ac3 ")
@@ -54,5 +59,5 @@ pub fn detect_encoders() -> Encoders needs { std.sys.Process } {
         }
     }
     if !h264 && problem.is_empty() { problem = "this ffmpeg build has no NVENC support" }
-    Encoders { usable, nvenc_problem: problem }
+    Encoders { usable, nvenc_problem: problem, av1enc }
 }

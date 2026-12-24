@@ -2,7 +2,7 @@
 
 The same drag-and-drop batch video encoder as [`cinch.py`](../cinch.py), rewritten in
 [Blood](https://github.com/anomalyco/blood) with a Blood UI window. It builds the same ffmpeg
-commands and shares its settings and presets with the Python version
+commands, adds the av1enc encoder, and shares its settings and presets with the Python version
 (`~/.config/cinch/settings.json`).
 
 ## Build and run
@@ -18,6 +18,24 @@ blood build cinch.main -o ./cinch
 
 At run time it uses `ffmpeg` and `ffprobe`, `zenity` for the file dialogs, and `xdg-open` to open files.
 
+### av1enc
+
+[av1enc](https://github.com/librelifecode/av1enc) is the default for AV1. Cinch looks for it beside its own
+program, then on `PATH`. Install a [release](https://github.com/librelifecode/av1enc/releases/latest), or
+build it into this folder:
+
+```sh
+git clone --branch v0.1.0 https://github.com/librelifecode/av1enc.git /tmp/av1enc
+(cd /tmp/av1enc && BLOOD_CC=clang blood build av1.main -o ./av1enc)
+cp /tmp/av1enc/av1enc .
+```
+
+Without it, Cinch offers the other AV1 encoders only. They are always in the codec list, and are the better
+choice for the smallest files (SVT-AV1) or 10-bit video, which av1enc makes 8-bit.
+
+av1enc has no bitrate limit, so for "Never bigger than the source" Cinch encodes a file that comes out bigger
+again at lower quality.
+
 ## Test
 
 ```sh
@@ -30,6 +48,8 @@ version's. After changing `cinch.py`, make it again with
 
 ## Differences from the Python version
 
+- The Python version doesn't have av1enc. It leaves out presets that use it, and opens with another codec
+  if it was the last one used here.
 - Blood UI only hears the left mouse button on Linux. What was in the right-click menu is now in a bar
   that appears below the list when files are selected.
 - Help for a setting appears below the settings on the left instead of in a tooltip.
@@ -46,6 +66,7 @@ version's. After changing `cinch.py`, make it again with
 |---|---|
 | `catalog.blood` | Containers, codecs and built-in presets |
 | `media.blood`, `command.blood` | Reading ffprobe's answer and building the ffmpeg command |
+| `av1enc.blood` | Finding av1enc and building the commands around it |
 | `job.blood`, `queue.blood` | Encoding one file, and the list of them |
 | `procs.blood`, `detect.blood`, `usage.blood` | Child processes, encoder detection, CPU/RAM/GPU load |
 | `settings.blood` | Settings and saved presets |

@@ -104,6 +104,7 @@ pub fn App.new(settings: Settings, encoders: Encoders, home: str) -> App {
         selected: Set.new()
     }
     a.set_opts(prefs.opts)
+    a.queue.shared.av1enc = encoders.av1enc.clone()
     if !encoders.nvenc_problem.is_empty() {
         a.dialog = .Notice {
             title: "NVENC isn't working"

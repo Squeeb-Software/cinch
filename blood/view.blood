@@ -173,7 +173,9 @@ fn video_settings(a: App, mut v: ui.View<Msg>, look: Look) {
         v.text_box("number", "${o.quality}", .Fixed { pt: 34.0 }, .Hug, number)
     }
     form_row(mut v, "speed", "Speed", look) { mut v =>
-        if encoding {
+        if encoding && !spec.speeds {
+            unavailable(mut v, "none", "Always fast", look)
+        } else if encoding {
             dropdown(mut v, "choice", SPEEDS, o.speed, .Speed, a.menu, look) { speed => .PickSpeed { speed } }
         } else {
             unavailable(mut v, "none", SPEEDS[o.speed], look)
@@ -257,15 +259,15 @@ fn field_spec(mut v: ui.View<Msg>, look: Look) -> ui.FieldSpec {
 fn hint(mut v: ui.View<Msg>, left: ui.Id, right: ui.Id) -> str {
     let extras = right.child("extras")
     if v.hover_within(left.child("speed")) {
-        "Slower makes a smaller file at the same quality. It matters a lot for AV1 and VP9 on the CPU, little for NVENC."
+        "Slower makes a smaller file at the same quality. It matters a lot for SVT-AV1 and VP9, little for NVENC. av1enc has only one speed."
     } else if v.hover_within(left.child("height")) {
         "Videos bigger than this are scaled down, going by their short side. Smaller ones are never scaled up."
     } else if v.hover_within(extras.child("subs")) {
         "MKV keeps every subtitle track and its fonts. MP4, MOV and WebM keep text subtitles; picture-based ones (DVD, Blu-ray) are dropped."
     } else if v.hover_within(extras.child("two_pass")) {
-        "Analyses the whole video first, so bits go where they're needed. VP9 and DVD take about twice as long, NVENC only a little longer. SVT-AV1 doesn't have it."
+        "Analyses the whole video first, so bits go where they're needed. VP9 and DVD take about twice as long, NVENC only a little longer. av1enc and SVT-AV1 don't have it."
     } else if v.hover_within(right.child("size").child("no_bigger")) {
-        "Caps the video bitrate at the source's. Without it, well-compressed videos (YouTube AV1 or VP9) can grow several times larger as H.264. Demanding scenes may look slightly softer."
+        "Caps the video bitrate at the source's. Without it, well-compressed videos (YouTube AV1 or VP9) can grow several times larger as H.264. Demanding scenes may look slightly softer. av1enc has no cap, so a file that comes out bigger is encoded again at lower quality."
     } else if v.hover_within(right.child("parallel")) {
         "How many files to encode at once. For NVENC, 2 or 3 makes the most of the GPU. For AV1 and VP9 on the CPU, use 1 or 2."
     } else {
