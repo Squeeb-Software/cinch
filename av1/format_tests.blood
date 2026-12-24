@@ -1,0 +1,99 @@
+/// Files in and out, and the encoder as a whole.
+namespace av1
+
+fn refusal(line: str) -> str {
+    let _ = av1.y4m.parse(line) catch { av1.y4m.Refused { why } => return why.clone() }
+    "accepted"
+}
+
+test "Y4M headers" {
+    let v: av1.bits.Video = av1.y4m.parse("YUV4MPEG2 W1919 H1080 F30000:1001 Ip A1:1 C420mpeg2 XCOLORRANGE=FULL\n")?
+    assert(v.width == 1919)
+    assert(v.height == 1080)
+    assert(v.rate == 30000)
+    assert(v.scale == 1001)
+    assert(v.full_range)
+    assert(av1.y4m.frame_size(v) == 1919 * 1080 + 960 * 540 * 2)
+    assert(av1.y4m.parse("YUV4MPEG2 W64 H64 F0:0")?.rate == 30)
+}
+
+test "video that can't be encoded is refused" {
+    assert(refusal("RIFF") == "it is not Y4M")
+    assert(refusal("YUV4MPEG2 W64 H64 C420p10").contains("420p10"))
+    assert(refusal("YUV4MPEG2 W64 H64 C444").contains("444"))
+    assert(refusal("YUV4MPEG2 W64 H64 It") == "it is interlaced")
+    assert(refusal("YUV4MPEG2 W4098 H64") == "it is larger than 4096x8704")
+    assert(refusal("YUV4MPEG2 W8 H64") == "it is smaller than 16x16")
+    assert(refusal("YUV4MPEG2 Wx H64").contains("bad number"))
+}
+
+test "the command line is understood" {
+    let o: Options = options(["-q", "80", "--live", "a.y4m", "-g", "30", "-"])?
+    assert(o.q == 80)
+    assert(o.gop == 30)
+    assert(o.live)
+    assert(o.input == "a.y4m")
+    assert(o.output == "-")
+    let wrong: [Vec<str>; 4] = [["-q", "0", "a", "b"], ["-q", "256", "a", "b"], ["--fast", "a", "b", "c"], ["--recon", "r", "-", "b"]]
+    for bad in wrong {
+        let said: str = ""
+        let _ = options(bad) catch {
+            av1.y4m.Refused { why } => {
+                said = why.clone()
+                Options {}
+            }
+        }
+        assert(!said.is_empty())
+    }
+}
+
+// A picture with detail that moves two pixels to the right each frame.
+@overflow(wrap)
+fn scene(w: u64, h: u64, t: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w { d.push((((x + 1000 - 2 * t) * 7) ^ (y * 5)).to_u8() / 2 + 60) }
+    }
+    for _ in 0..(w + 1) / 2 * ((h + 1) / 2) * 2 { d.push(128) }
+    d
+}
+
+fn encode(w: u64, h: u64, frames: u64, tiles: u64, mut shown: Vec<u8>) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let e = av1.encoder.Encoder.new(av1.encoder.Config { video: av1.bits.Video { width: w, height: h }, q: 60, gop: 4 }, tiles)
+    let src = av1.picture.Picture.new(w, h)
+    let out: Vec<Vec<u8>> = []
+    for t in 0..frames {
+        src.fill(scene(w, h, t))
+        out.push(e.frame(src))
+        shown.clear()
+        e.shown(mut shown)
+    }
+    out
+}
+
+test "encoding is repeatable, close to the source, and cheaper after a key frame" {
+    provide { std.tasks.PoolTasks } {
+        let shown: Vec<u8> = []
+        let a: Vec<Vec<u8>> = encode(200, 136, 6, 2, mut shown)
+        let again: Vec<u8> = []
+        let b: Vec<Vec<u8>> = encode(200, 136, 6, 2, mut again)
+        assert(a == b)
+        assert(shown == again)
+        let want: Vec<u8> = scene(200, 136, 5)
+        assert(shown.len() == want.len())
+        let sum: u64 = 0
+        for i in 0..200u64 * 136 {
+            let d: i64 = shown[i].to_i64() - want[i].to_i64()
+            sum += (d * d).to_u64()
+        }
+        assert(sum < 200 * 136 * 40)
+        // Temporal delimiter, then a sequence header on key frames only.
+        assert(a[0][0] == 0x12)
+        assert(a[0][2] == 0x0A)
+        assert(a[4][2] == 0x0A)
+        assert(a[1][2] == 0x32)
+        assert(a[1].len() * 2 < a[0].len())
+        // A key frame starts afresh.
+        let _ = encode(200, 136, 1, 2, mut shown)
+    }
+}

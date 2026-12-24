@@ -1,0 +1,92 @@
+// Pictures with a border wide enough for motion vectors to point outside the frame.
+namespace av1.picture
+
+/// Border around the luma plane; chroma has half as much.
+pub const PAD: u64 = 128
+
+/// Motion of a 16x16 area, in eighths of a pixel.
+@derive(Copy, Eq)
+pub struct Mv {
+    pub r: i32 = 0
+    pub c: i32 = 0
+}
+
+/// One 4:2:0 picture. Chroma rows hold U on the left and V on the right.
+pub struct Picture {
+    pub y: Vec<u8> = []
+    pub uv: Vec<u8> = []
+    /// Bytes from one row to the next, in both planes.
+    pub stride: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// Rows without the border, rounded up to whole superblocks.
+    pub rows: u64 = 0
+    /// Motion used by each 16x16 area, and areas to a row.
+    pub mv: Vec<Mv> = []
+    pub mv_cols: u64 = 0
+}
+
+/// Allocates a picture.
+pub fn Picture.new(width: u64, height: u64) -> Picture {
+    let stride: u64 = (width + 63) / 64 * 64 + 2 * PAD
+    let rows: u64 = (height + 63) / 64 * 64
+    let mv_cols: u64 = (width + 63) / 64 * 4
+    Picture {
+        y: Vec.filled(stride * (rows + 2 * PAD), 128u8)
+        uv: Vec.filled(stride * (rows / 2 + PAD), 128u8)
+        stride, width, height, rows
+        mv: Vec.filled(mv_cols * rows / 16, Mv {}), mv_cols
+    }
+}
+
+/// Offset of the first luma pixel.
+@inline
+pub fn Picture.y0(p: Picture) -> u64 { PAD * p.stride + PAD }
+
+/// Offset of the first U pixel; V is half a stride further on.
+@inline
+pub fn Picture.u0(p: Picture) -> u64 { PAD / 2 * p.stride + PAD / 2 }
+
+/// Repeats the last pixels of each row, `used` of which are real, out to `to`, and the first over the
+/// `pad` bytes before `at`.
+pub fn widen(mut row: [u8], at: u64, used: u64, pad: u64, to: u64) {
+    let first: u8 = row[at]
+    let last: u8 = row[at + used - 1]
+    std.slice.fill(mut row[at - pad..at], first)
+    std.slice.fill(mut row[at + used..to], last)
+}
+
+/// Fills the border above and below; every row in between must be complete.
+pub fn Picture.cap(mut p: Picture) {
+    let s: u64 = p.stride
+    let last: u64 = PAD + p.height - 1
+    for r in 0..PAD { p.y.copy_within(r * s, PAD * s, s) }
+    for r in last + 1..p.rows + 2 * PAD { p.y.copy_within(r * s, last * s, s) }
+    let half: u64 = PAD / 2
+    let end: u64 = half + (p.height + 1) / 2 - 1
+    for r in 0..half { p.uv.copy_within(r * s, half * s, s) }
+    for r in end + 1..p.rows / 2 + PAD { p.uv.copy_within(r * s, end * s, s) }
+}
+
+/// Fills the picture from planar 4:2:0 bytes.
+pub fn Picture.fill(mut p: Picture, data: [u8]) {
+    let s: u64 = p.stride
+    for r in 0..p.height {
+        let at: u64 = p.y0() + r * s
+        std.slice.copy_bytes(mut p.y[at..at + p.width], data[r * p.width..(r + 1) * p.width])
+        widen(mut p.y, at, p.width, PAD, (PAD + r + 1) * s)
+    }
+    let cw: u64 = (p.width + 1) / 2
+    let ch: u64 = (p.height + 1) / 2
+    let from: u64 = p.width * p.height
+    for plane in 0..2 {
+        for r in 0..ch {
+            let row: u64 = (PAD / 2 + r) * s + plane * s / 2
+            let at: u64 = row + PAD / 2
+            let o: u64 = from + (plane * ch + r) * cw
+            std.slice.copy_bytes(mut p.uv[at..at + cw], data[o..o + cw])
+            widen(mut p.uv, at, cw, PAD / 2, row + s / 2)
+        }
+    }
+    p.cap()
+}

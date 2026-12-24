@@ -1,0 +1,721 @@
+// Encodes one tile: a band of superblock rows across the whole frame. Each superblock is decided and
+// reconstructed first, then written out.
+namespace av1.tile
+
+/// Settings shared by a frame's tiles.
+pub struct Job {
+    pub key: bool = false
+    pub qidx: u64 = 100
+    /// Frame size rounded up to whole 8x8 blocks.
+    pub w8: u64 = 0
+    pub h8: u64 = 0
+    pub luma: av1.dct.Quant = av1.dct.Quant {}
+    pub chroma: av1.dct.Quant = av1.dct.Quant {}
+    /// Price of one bit, in squared and in absolute error.
+    pub lambda: f32 = 1.0
+    pub sad_lambda: f32 = 1.0
+    /// Estimated bits of a block's mode information.
+    pub head: f32 = 4.0
+    /// Mean difference in a pixel below which whole-pixel motion is good enough.
+    pub fine: f32 = 0.4
+    /// The search's `Area.calm`.
+    pub calm: f32 = 0.0
+    /// Pictures used as LAST and GOLDEN.
+    pub last: u64 = 0
+    pub golden: u64 = 0
+    pub filter: av1.deblock.Strength = av1.deblock.Strength {}
+}
+
+// Coded size of each plane's coefficients, kept at the block's first 8x8 area.
+@derive(Copy)
+struct Blk { y: u16 = 0, u: u16 = 0, v: u16 = 0 }
+
+// A block tried whole, kept while its quarters are tried.
+struct Trial {
+    y: Vec<u8>
+    uv: Vec<u8>
+    lev: Vec<i16>
+    mode: u8 = 0
+    blk: Blk = Blk {}
+}
+
+fn Trial.new() -> Trial {
+    Trial { y: Vec.filled(1088, 0u8), uv: Vec.filled(1088, 0u8), lev: Vec.filled(1536, 0i16) }
+}
+
+/// A tile's state. Planes start at the tile's first row.
+pub struct Tile {
+    /// First luma row, and number of rows, in whole superblocks.
+    pub top: u64 = 0
+    pub rows: u64 = 0
+    pub stride: u64 = 0
+    pub y: Vec<u8> = []
+    pub uv: Vec<u8> = []
+    pub coder: av1.rc.Coder = av1.rc.Coder {}
+    pub cdf: Vec<u16> = []
+    pub mi: Vec<av1.mvs.Mi> = []
+    pub mi_stride: u64 = 0
+    blk: Vec<Blk> = []
+    // Levels of the current superblock: luma, then U, then V, each in coding order.
+    lev: Vec<i16>
+    work: av1.dct.Work = av1.dct.Work {}
+    levels: av1.coef.Levels = av1.coef.Levels {}
+    edge: av1.pred.Edge = av1.pred.Edge {}
+    stack: av1.mvs.Stack = av1.mvs.Stack {}
+    pred: Vec<u8>
+    big: Trial
+    small: Trial
+    // Coefficient contexts by plane, in 4x4 units.
+    top_y: Vec<u8> = []
+    top_u: Vec<u8> = []
+    top_v: Vec<u8> = []
+    left_y: Vec<u8>
+    left_u: Vec<u8>
+    left_v: Vec<u8>
+    me: av1.search.State
+}
+
+/// Allocates a tile for frames `width` pixels wide.
+pub fn Tile.new(width: u64, top: u64, rows: u64) -> Tile {
+    let w: u64 = (width + 63) / 64 * 64
+    let stride: u64 = w + 64
+    let me = av1.search.State { grid_stride: w / 16 + 2, grid: Vec.filled((w / 16 + 2) * (rows / 16 + 1), av1.search.Step {}) }
+    let cells: u64 = (w / 8 + 8) * (rows / 8)
+    Tile {
+        top, rows, stride, me
+        y: Vec.filled(stride * rows + 64, 0u8)
+        uv: Vec.filled(stride * rows / 2 + 64, 0u8)
+        cdf: Vec.filled(av1.tab.CTX_LEN, 0u16)
+        mi: Vec.filled(cells, av1.mvs.Mi {})
+        mi_stride: w / 8 + 8
+        blk: Vec.filled(cells, Blk {})
+        lev: Vec.filled(4096 + 2048 + 16, 0i16)
+        pred: Vec.filled(64 * 65, 0u8)
+        big: Trial.new(), small: Trial.new()
+        left_y: Vec.filled(32, 0u8), left_u: Vec.filled(32, 0u8), left_v: Vec.filled(32, 0u8)
+        top_y: Vec.filled(w / 4 + 32, 0u8)
+        top_u: Vec.filled(w / 8 + 32, 0u8)
+        top_v: Vec.filled(w / 8 + 32, 0u8)
+    }
+}
+
+// Position of a pixel in coding order within its superblock.
+@overflow(wrap)
+@inline(always)
+fn zorder(x: u64, y: u64) -> u64 {
+    let r: u64 = 0
+    for b in 0..3 {
+        r = r | (((x >> (3 + b)) & 1) << (2 * b)) | (((y >> (3 + b)) & 1) << (2 * b + 1))
+    }
+    r * 64
+}
+
+@overflow(wrap)
+@inline(always)
+fn log2(n: u64) -> u64 { 63 - std.u64.leading_zeros(n) }
+
+/// Encodes the tile. `cdf` must hold the starting contexts.
+pub fn Tile.encode(mut t: Tile, j: Job, src: av1.picture.Picture, refs: Vec<av1.picture.Picture>) {
+    t.coder.reset()
+    std.slice.fill(mut t.top_y, 0)
+    std.slice.fill(mut t.top_u, 0)
+    std.slice.fill(mut t.top_v, 0)
+    // Areas not searched yet still hold the last frame's vectors, which must not outlive a key frame.
+    if j.key { std.slice.fill(mut t.me.grid, av1.search.Step {}) }
+    let y: u64 = t.top
+    while y < t.top + t.rows && y < j.h8 {
+        std.slice.fill(mut t.left_y, 0)
+        std.slice.fill(mut t.left_u, 0)
+        std.slice.fill(mut t.left_v, 0)
+        let x: u64 = 0
+        while x < j.w8 {
+            if j.key {
+                key_block(mut t, j, src, x, y, 64)
+            } else {
+                inter_super(mut t, j, src, refs, x, y)
+            }
+            write_block(mut t, j, x, y, 64)
+            x += 64
+        }
+        y += 64
+    }
+    t.coder.finish()
+    if j.filter.y > 0 {
+        av1.deblock.tile(mut t.y, mut t.uv, t.stride, t.mi, t.mi_stride, j.w8 / 8, std.num.min(t.rows, j.h8 - t.top) / 8, j.filter)
+    }
+}
+
+@overflow(wrap)
+fn stamp(mut t: Tile, x: u64, y: u64, n: u64, m: av1.mvs.Mi) {
+    let at: u64 = (y - t.top) / 8 * t.mi_stride + x / 8
+    for r in 0..n / 8 {
+        for c in 0..n / 8 { t.mi[at + r * t.mi_stride + c] = m }
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn cell(t: Tile, x: u64, y: u64) -> u64 { (y - t.top) / 8 * t.mi_stride + x / 8 }
+
+// Splits as far as the frame's edge requires, and otherwise where that costs less.
+@overflow(wrap)
+fn key_block(mut t: Tile, j: Job, src: av1.picture.Picture, x: u64, y: u64, n: u64) -> f32 {
+    if x >= j.w8 || y >= j.h8 { return 0.0 }
+    let h: u64 = n / 2
+    if n == 64 || x + h >= j.w8 && n > 8 || y + h >= j.h8 && n > 8 {
+        let sum: f32 = 0.0
+        for q in 0..4 { sum += key_block(mut t, j, src, x + (q & 1) * h, y + (q >> 1) * h, h) }
+        return sum
+    }
+    let whole: f32 = intra_try(mut t, j, src, x, y, n)
+    if n == 8 {
+        return whole
+    }
+    let at: u64 = cell(t, x, y)
+    let blk: Blk = t.blk[at]
+    if blk.y == 0 && blk.u == 0 && blk.v == 0 { return whole }
+    let m: av1.mvs.Mi = t.mi[at]
+    save(mut t, x, y, n)
+    let sum: f32 = j.lambda * 3.0
+    for q in 0..4 {
+        sum += key_block(mut t, j, src, x + (q & 1) * h, y + (q >> 1) * h, h)
+        if sum >= whole { break }
+    }
+    if sum < whole { return sum }
+    restore(mut t, x, y, n)
+    stamp(mut t, x, y, n, m)
+    t.blk[at] = blk
+    whole
+}
+
+@overflow(wrap)
+fn copy_rect(mut d: Vec<u8>, dn: u64, ds: u64, s: Vec<u8>, sn: u64, ss: u64, n: u64) {
+    for r in 0..n { d.copy_from_slice(dn + r * ds, s, sn + r * ss, n) }
+}
+
+@overflow(wrap)
+fn save(mut t: Tile, x: u64, y: u64, n: u64) {
+    let a: u64 = (y - t.top) * t.stride + x
+    let b: u64 = (y - t.top) / 2 * t.stride + x / 2
+    let z: u64 = zorder(x, y)
+    if n == 32 { keep(mut t.big, t.y, t.uv, t.lev, a, b, z, t.stride, n) } else { keep(mut t.small, t.y, t.uv, t.lev, a, b, z, t.stride, n) }
+}
+
+@overflow(wrap)
+fn keep(mut k: Trial, y: Vec<u8>, uv: Vec<u8>, lev: Vec<i16>, a: u64, b: u64, z: u64, s: u64, n: u64) {
+    let h: u64 = n / 2
+    copy_rect(mut k.y, 0, n, y, a, s, n)
+    copy_rect(mut k.uv, 0, h, uv, b, s, h)
+    copy_rect(mut k.uv, h * h, h, uv, b + s / 2, s, h)
+    std.slice.copy_from(mut k.lev[0..n * n], lev[z..z + n * n])
+    std.slice.copy_from(mut k.lev[1024..1024 + h * h], lev[4096 + z / 4..4096 + z / 4 + h * h])
+    let _ = std.slice.copy_from(mut k.lev[1280..1280 + h * h], lev[5120 + z / 4..5120 + z / 4 + h * h])
+}
+
+@overflow(wrap)
+fn restore(mut t: Tile, x: u64, y: u64, n: u64) {
+    let a: u64 = (y - t.top) * t.stride + x
+    let b: u64 = (y - t.top) / 2 * t.stride + x / 2
+    let z: u64 = zorder(x, y)
+    if n == 32 { unkeep(t.big, mut t.y, mut t.uv, mut t.lev, a, b, z, t.stride, n) } else { unkeep(t.small, mut t.y, mut t.uv, mut t.lev, a, b, z, t.stride, n) }
+}
+
+@overflow(wrap)
+fn unkeep(k: Trial, mut y: Vec<u8>, mut uv: Vec<u8>, mut lev: Vec<i16>, a: u64, b: u64, z: u64, s: u64, n: u64) {
+    let h: u64 = n / 2
+    copy_rect(mut y, a, s, k.y, 0, n, n)
+    copy_rect(mut uv, b, s, k.uv, 0, h, h)
+    copy_rect(mut uv, b + s / 2, s, k.uv, h * h, h, h)
+    std.slice.copy_from(mut lev[z..z + n * n], k.lev[0..n * n])
+    std.slice.copy_from(mut lev[4096 + z / 4..4096 + z / 4 + h * h], k.lev[1024..1024 + h * h])
+    let _ = std.slice.copy_from(mut lev[5120 + z / 4..5120 + z / 4 + h * h], k.lev[1280..1280 + h * h])
+}
+
+// Predicts, codes and reconstructs one plane of an intra block. Returns its cost.
+fn code_plane(mut w: av1.dct.Work, mut lev: Vec<i16>, z: u64, mut rec: Vec<u8>, at: u64, stride: u64, src: Vec<u8>, from: u64, ss: u64, n: u64, q: av1.dct.Quant, lambda: f32, mut eob: u16) -> f32 {
+    let low: i32 = 0
+    let energy: f32 = av1.pred.diff(mut w.res, src, from, ss, rec, at, stride, n, mut low).to_f32()
+    let r: av1.dct.Coded = av1.dct.forward(mut w, mut lev, z, n, q, energy, low.to_f32())
+    if r.eob == 0 || energy <= r.dist + lambda * r.bits {
+        eob = 0
+        return energy + lambda * 0.5
+    }
+    eob = r.eob.to_u16()
+    av1.dct.inverse(mut w, mut rec, at, stride, n, r.eob)
+    r.dist + lambda * r.bits
+}
+
+// Codes an intra block with its best mode and returns the cost.
+@overflow(wrap)
+fn intra_try(mut t: Tile, j: Job, src: av1.picture.Picture, x: u64, y: u64, n: u64) -> f32 {
+    let s: u64 = t.stride
+    let a: u64 = (y - t.top) * s + x
+    let from: u64 = src.y0() + y * src.stride + x
+    let top: bool = y > t.top
+    let left: bool = x > 0
+    t.edge.load(t.y, a, s, n, y - t.top, x, j.w8 - x, j.h8 - y)
+    let best: f32 = 1.0e30
+    let mode: u8 = 0
+    for m in [av1.pred.DC, av1.pred.V, av1.pred.H, av1.pred.SMOOTH, av1.pred.SMOOTH_V, av1.pred.SMOOTH_H, av1.pred.PAETH] {
+        if m == av1.pred.V && !top || m == av1.pred.H && !left { continue }
+        av1.pred.intra(mut t.pred, 0, 64, n, m, t.edge)
+        let cost: f32 = av1.pred.sad(src.y, from, src.stride, t.pred, 0, 64, n).to_f32() + (if m == av1.pred.DC { 0.0 } else { j.sad_lambda * 2.0 })
+        if cost < best {
+            best = cost
+            mode = m
+        }
+    }
+    av1.pred.intra(mut t.y, a, s, n, mode, t.edge)
+    let z: u64 = zorder(x, y)
+    let b: Blk = Blk {}
+    let cost: f32 = code_plane(mut t.work, mut t.lev, z, mut t.y, a, s, src.y, from, src.stride, n, j.luma, j.lambda, mut b.y)
+    let h: u64 = n / 2
+    for p in 0..2 {
+        let c: u64 = (y - t.top) / 2 * s + x / 2 + p * s / 2
+        let o: u64 = src.u0() + y / 2 * src.stride + x / 2 + p * src.stride / 2
+        t.edge.load(t.uv, c, s, h, y - t.top, x, (j.w8 - x) / 2, (j.h8 - y) / 2)
+        av1.pred.intra(mut t.uv, c, s, h, av1.pred.DC, t.edge)
+        let zc: u64 = 4096 + p * 1024 + z / 4
+        if p == 0 {
+            cost += code_plane(mut t.work, mut t.lev, zc, mut t.uv, c, s, src.uv, o, src.stride, h, j.chroma, j.lambda, mut b.u)
+        } else {
+            cost += code_plane(mut t.work, mut t.lev, zc, mut t.uv, c, s, src.uv, o, src.stride, h, j.chroma, j.lambda, mut b.v)
+        }
+    }
+    stamp(mut t, x, y, n, av1.mvs.Mi { size: log2(n).to_u8(), mode, skip: b.y == 0 && b.u == 0 && b.v == 0 })
+    let at: u64 = cell(t, x, y)
+    t.blk[at] = b
+    cost + j.lambda * 6.0
+}
+
+// Searches a superblock's motion, then codes its blocks.
+@overflow(wrap)
+fn inter_super(mut t: Tile, j: Job, src: av1.picture.Picture, refs: Vec<av1.picture.Picture>, x: u64, y: u64) {
+    let r: u64 = j.last
+    let a = av1.search.Area {
+        src_at: src.y0() + y * src.stride + x, src_stride: src.stride
+        ref_at: refs[r].y0() + y * refs[r].stride + x, ref_stride: refs[r].stride
+        x, y, w8: j.w8, h8: j.h8
+        cell: ((y - t.top) / 16 + 1) * t.me.grid_stride + x / 16 + 1
+        lambda: j.sad_lambda, head: j.head, calm: j.calm
+    }
+    t.me.run(a, src.y, refs[r].y, refs[r].mv, y / 16 * refs[r].mv_cols + x / 16, refs[r].mv_cols)
+    inter_block(mut t, j, src, refs, x, y, 64)
+}
+
+@overflow(wrap)
+fn inter_block(mut t: Tile, j: Job, src: av1.picture.Picture, refs: Vec<av1.picture.Picture>, x: u64, y: u64, n: u64) {
+    if x >= j.w8 || y >= j.h8 { return }
+    if t.me.look(x & 63, y & 63, n) is .Some(v) {
+        inter_code(mut t, j, src, refs, x, y, n, v)
+        return
+    }
+    let h: u64 = n / 2
+    for q in 0..4 { inter_block(mut t, j, src, refs, x + (q & 1) * h, y + (q >> 1) * h, h) }
+}
+
+// Difference between the source at `from` and the reference moved by `v`.
+@overflow(wrap)
+fn probe(mut pred: Vec<u8>, src: av1.picture.Picture, ref: av1.picture.Picture, from: u64, base: u64, n: u64, v: av1.picture.Mv) -> f32 {
+    let o: u64 = base + ((v.r >> 3).to_i64() * ref.stride.to_i64() + (v.c >> 3).to_i64()).to_u64()
+    let fx: u64 = ((v.c & 7) * 2).to_u64()
+    let fy: u64 = ((v.r & 7) * 2).to_u64()
+    if fx == 0 && fy == 0 { return av1.pred.sad(src.y, from, src.stride, ref.y, o, ref.stride, n).to_f32() }
+    av1.pred.inter(mut pred, 0, 64, ref.y, o, ref.stride, n, fx, fy, false)
+    av1.pred.sad(src.y, from, src.stride, pred, 0, 64, n).to_f32()
+}
+
+// Where a parabola through the costs at -8, 0 and 8 has its lowest point, to the nearest multiple of 2.
+@inline
+fn lowest(less: f32, mid: f32, more: f32) -> i32 {
+    let bend: f32 = less + more - 2.0 * mid
+    if bend <= 0.0 { return 0 }
+    let at: f32 = (less - more) / bend * 2.0
+    std.num.clamp(std.f32.round(at).to_i32(), -2, 2) * 2
+}
+
+// Refines a whole-pixel vector to a quarter of a pixel. Returns the block's lowest difference.
+@overflow(wrap)
+fn refine(mut t: Tile, j: Job, src: av1.picture.Picture, ref: av1.picture.Picture, x: u64, y: u64, n: u64, mut mv: av1.picture.Mv) -> f32 {
+    let from: u64 = src.y0() + y * src.stride + x
+    let base: u64 = ref.y0() + y * ref.stride + x
+    let start: av1.picture.Mv = mv
+    let best: f32 = probe(mut t.pred, src, ref, from, base, n, mv)
+    // Nothing to gain on areas that already match.
+    if best < (n * n).to_f32() * j.fine { return best }
+    // Neighbours often move exactly the same way, and repeating their vector takes few bits.
+    let hit: bool = false
+    let at: u64 = cell(t, x, y)
+    for k in 0..2 {
+        if k == 0 && x == 0 || k == 1 && y == t.top { continue }
+        let m: av1.mvs.Mi = t.mi[if k == 0 { at - 1 } else { at - t.mi_stride }]
+        if m.ref == 0 || m.mv == mv || far(m.mv, start) { continue }
+        let e: f32 = probe(mut t.pred, src, ref, from, base, n, m.mv)
+        if e < best {
+            best = e
+            mv = m.mv
+            hit = true
+        }
+    }
+    if hit {
+        let mid: av1.picture.Mv = mv
+        for k in 0..4 {
+            let e: f32 = probe(mut t.pred, src, ref, from, base, n, around(mid, k, 2)) + j.sad_lambda * 2.0
+            if e < best {
+                best = e
+                mv = around(mid, k, 2)
+            }
+        }
+        return best
+    }
+    // The costs a whole pixel away, which take no interpolation, tell roughly where the best place is.
+    let side: [f32; 4] = [0.0; 4]
+    for k in 0..4 { side[k] = probe(mut t.pred, src, ref, from, base, n, around(start, k, 8)) }
+    let v = av1.picture.Mv { r: start.r + lowest(side[2], best, side[3]), c: start.c + lowest(side[0], best, side[1]) }
+    if v != start {
+        let e: f32 = probe(mut t.pred, src, ref, from, base, n, v) + j.sad_lambda
+        if e < best {
+            best = e
+            mv = v
+        }
+    }
+    // Then step around it, without going back.
+    let seen: av1.picture.Mv = start
+    for _ in 0..2 {
+        let mid: av1.picture.Mv = mv
+        for k in 0..4 {
+            let to: av1.picture.Mv = around(mid, k, 2)
+            if to == seen { continue }
+            let e: f32 = probe(mut t.pred, src, ref, from, base, n, to) + j.sad_lambda
+            if e < best {
+                best = e
+                mv = to
+            }
+        }
+        if mv == mid { break }
+        seen = mid
+    }
+    best
+}
+
+// Whether two vectors are more than a pixel apart.
+@overflow(wrap)
+@inline(always)
+fn far(a: av1.picture.Mv, b: av1.picture.Mv) -> bool { (a.r - b.r + 8).to_u32() > 16 || (a.c - b.c + 8).to_u32() > 16 }
+
+// Neighbour `k` of `v`: left, right, above or below by `d`.
+@overflow(wrap)
+@inline(always)
+fn around(v: av1.picture.Mv, k: u64, d: i32) -> av1.picture.Mv {
+    let s: i32 = if k & 1 == 0 { 0 - d } else { d }
+    if k < 2 { av1.picture.Mv { r: v.r, c: v.c + s } } else { av1.picture.Mv { r: v.r + s, c: v.c } }
+}
+
+// Codes one block with motion `v`, or as intra where that predicts better.
+@overflow(wrap)
+fn inter_code(mut t: Tile, j: Job, src: av1.picture.Picture, refs: Vec<av1.picture.Picture>, x: u64, y: u64, n: u64, v: av1.search.Step) {
+    let mv = av1.picture.Mv { r: v.r * 8, c: v.c * 8 }
+    let sad: f32 = refine(mut t, j, src, refs[j.last], x, y, n, mut mv)
+    if n <= 32 && sad > (n * n).to_f32() * 2.0 && intra_wins(mut t, j, src, x, y, n, sad) {
+        let _ = intra_try(mut t, j, src, x, y, n)
+        return
+    }
+    let s: u64 = t.stride
+    let ss: u64 = refs[j.last].stride
+    let a: u64 = (y - t.top) * s + x
+    let o: u64 = refs[j.last].y0() + y * ss + x + ((mv.r >> 3).to_i64() * ss.to_i64() + (mv.c >> 3).to_i64()).to_u64()
+    av1.pred.inter(mut t.y, a, s, refs[j.last].y, o, ss, n, ((mv.c & 7) * 2).to_u64(), ((mv.r & 7) * 2).to_u64(), true)
+    let h: u64 = n / 2
+    let c: u64 = (y - t.top) / 2 * s + x / 2
+    let co: u64 = refs[j.last].u0() + y / 2 * ss + x / 2 + ((mv.r >> 4).to_i64() * ss.to_i64() + (mv.c >> 4).to_i64()).to_u64()
+    for p in 0..2 {
+        av1.pred.inter(mut t.uv, c + p * s / 2, s, refs[j.last].uv, co + p * ss / 2, ss, h, (mv.c & 15).to_u64(), (mv.r & 15).to_u64(), true)
+    }
+    // A 64x64 block is only written whole when it has no residual; otherwise it becomes four.
+    let size: u64 = std.num.min(n, 32)
+    let some: bool = false
+    for q in 0..(if n == 64 { 4u64 } else { 1u64 }) {
+        let bx: u64 = x + (q & 1) * 32
+        let by: u64 = y + (q >> 1) * 32
+        if bx >= j.w8 || by >= j.h8 { continue }
+        let b: Blk = residual(mut t, j, src, bx, by, size)
+        let skip: bool = b.y == 0 && b.u == 0 && b.v == 0
+        if !skip { some = true }
+        stamp(mut t, bx, by, size, av1.mvs.Mi { size: log2(size).to_u8(), ref: 1, skip, mv })
+        let at: u64 = cell(t, bx, by)
+        t.blk[at] = b
+    }
+    if n == 64 && !some { stamp(mut t, x, y, 64, av1.mvs.Mi { size: 6, ref: 1, skip: true, mv }) }
+}
+
+@overflow(wrap)
+fn residual(mut t: Tile, j: Job, src: av1.picture.Picture, x: u64, y: u64, n: u64) -> Blk {
+    let s: u64 = t.stride
+    let a: u64 = (y - t.top) * s + x
+    let z: u64 = zorder(x, y)
+    let b: Blk = Blk {}
+    let _ = code_plane(mut t.work, mut t.lev, z, mut t.y, a, s, src.y, src.y0() + y * src.stride + x, src.stride, n, j.luma, j.lambda, mut b.y)
+    let c: u64 = (y - t.top) / 2 * s + x / 2
+    let o: u64 = src.u0() + y / 2 * src.stride + x / 2
+    let _ = code_plane(mut t.work, mut t.lev, 4096 + z / 4, mut t.uv, c, s, src.uv, o, src.stride, n / 2, j.chroma, j.lambda, mut b.u)
+    let _ = code_plane(mut t.work, mut t.lev, 5120 + z / 4, mut t.uv, c + s / 2, s, src.uv, o + src.stride / 2, src.stride, n / 2, j.chroma, j.lambda, mut b.v)
+    b
+}
+
+// Whether the best simple intra prediction beats motion compensation's difference `sad`.
+@overflow(wrap)
+fn intra_wins(mut t: Tile, j: Job, src: av1.picture.Picture, x: u64, y: u64, n: u64, sad: f32) -> bool {
+    let a: u64 = (y - t.top) * t.stride + x
+    let from: u64 = src.y0() + y * src.stride + x
+    t.edge.load(t.y, a, t.stride, n, y - t.top, x, j.w8 - x, j.h8 - y)
+    for m in [av1.pred.DC, av1.pred.SMOOTH, av1.pred.PAETH] {
+        av1.pred.intra(mut t.pred, 0, 64, n, m, t.edge)
+        if av1.pred.sad(src.y, from, src.stride, t.pred, 0, 64, n).to_f32() * 1.1 + j.sad_lambda * 8.0 < sad { return true }
+    }
+    false
+}
+
+// Writes the partition tree and its blocks.
+@overflow(wrap)
+fn write_block(mut t: Tile, j: Job, x: u64, y: u64, n: u64) {
+    if x >= j.w8 || y >= j.h8 { return }
+    let h: u64 = n / 2
+    let at: u64 = cell(t, x, y)
+    let k: u64 = log2(n)
+    let size: u64 = t.mi[at].size.to_u64()
+    let above: u64 = if y > t.top && t.mi[at - t.mi_stride].size.to_u64() < k { 1 } else { 0 }
+    let beside: u64 = if x > 0 && t.mi[at - 1].size.to_u64() < k { 1 } else { 0 }
+    let ctx: u64 = beside * 2 + above
+    let rows: bool = n == 8 || y + h < j.h8
+    let cols: bool = n == 8 || x + h < j.w8
+    let split: bool = size < k
+    if n == 8 {
+        t.coder.sym(mut t.cdf, av1.tab.PART8 + ctx * 5, 0, 4)
+    } else {
+        let row: u64 = av1.tab.PART + ((k - 4) * 4 + ctx) * 11
+        if rows && cols {
+            t.coder.sym(mut t.cdf, row, if split { 3 } else { 0 }, 10)
+        } else if rows || cols {
+            // Only a split or its forced alternative is possible: the odds come from the full CDF.
+            let p: u32 = 0
+            for i in if cols { [2u64, 3, 4, 6, 7, 9] } else { [1u64, 3, 4, 5, 6, 8] } {
+                p += t.cdf[row + i - 1].to_u32() - t.cdf[row + i].to_u32()
+            }
+            t.coder.bool(split, p)
+        }
+    }
+    if split {
+        for q in 0..4 { write_block(mut t, j, x + (q & 1) * h, y + (q >> 1) * h, h) }
+        return
+    }
+    let m: av1.mvs.Mi = t.mi[at]
+    let near: u64 = (if y > t.top && t.mi[at - t.mi_stride].skip { 1 } else { 0 }) + (if x > 0 && t.mi[at - 1].skip { 1 } else { 0 })
+    t.coder.sym(mut t.cdf, av1.tab.SKIP + near * 3, if m.skip { 1 } else { 0 }, 2)
+    if j.key {
+        let up: u64 = if y > t.top { mode_ctx(t.mi[at - t.mi_stride].mode) } else { 0 }
+        let side: u64 = if x > 0 { mode_ctx(t.mi[at - 1].mode) } else { 0 }
+        t.coder.sym(mut t.cdf, av1.tab.KF_Y + (up * 5 + side) * 14, m.mode.to_u64(), 13)
+        write_intra(mut t, m)
+    } else {
+        write_mode(mut t, j, x, y, n, mut m)
+    }
+    write_coefs(mut t, j, x, y, n, m)
+}
+
+// Mode information in an inter frame.
+@overflow(wrap)
+fn write_mode(mut t: Tile, j: Job, x: u64, y: u64, n: u64, mut m: av1.mvs.Mi) {
+    let at: u64 = cell(t, x, y)
+    let top: bool = y > t.top
+    let left: bool = x > 0
+    let up: u8 = if top { t.mi[at - t.mi_stride].ref } else { 0 }
+    let side: u8 = if left { t.mi[at - 1].ref } else { 0 }
+    let intra: u64 = (if top && up == 0 { 1 } else { 0 }) + (if left && side == 0 { 1 } else { 0 })
+    let ctx: u64 = if top && left { if intra == 2 { 3 } else { intra } } else { 2 * intra }
+    t.coder.sym(mut t.cdf, av1.tab.IS_INTER + ctx * 3, if m.ref > 0 { 1 } else { 0 }, 2)
+    if m.ref == 0 {
+        t.coder.sym(mut t.cdf, av1.tab.Y_MODE + std.num.min(m.size.to_u64() - 2, 3) * 14, m.mode.to_u64(), 13)
+        write_intra(mut t, m)
+        return
+    }
+    let near: i64 = (if up == 1 { 1 } else { 0 }) + (if side == 1 { 1 } else { 0 })
+    let gold: i64 = (if up == 4 { 1 } else { 0 }) + (if side == 4 { 1 } else { 0 })
+    let g: bool = m.ref == 4
+    write_ref(mut t, 0, near + gold, 0)
+    write_ref(mut t, 2, near - gold, if g { 1 } else { 0 })
+    if g { write_ref(mut t, 4, 0 - gold, 1) } else { write_ref(mut t, 3, near, 0) }
+    let grid = av1.mvs.Grid { stride: t.mi_stride, cols: j.w8 / 4, rows: j.h8 / 4, above: t.top / 4 }
+    t.stack.build(t.mi, grid, x / 4, (y - t.top) / 4, n / 4, m.ref)
+    let hit: u64 = 9
+    for i in 0..std.num.min(std.num.max(t.stack.count, 1), 4) {
+        if hit == 9 && t.stack.mv[i] == m.mv { hit = i }
+    }
+    let zero: bool = m.mv.r == 0 && m.mv.c == 0
+    m.fresh = hit == 9 && !zero
+    t.coder.sym(mut t.cdf, av1.tab.NEWMV + t.stack.new_ctx * 3, if m.fresh { 0 } else { 1 }, 2)
+    if m.fresh {
+        // The predictor that leaves the shortest difference.
+        let best: u64 = 0
+        let cost: u32 = 1000
+        for i in 0..std.num.min(std.num.max(t.stack.count, 1), 3) {
+            let c: u32 = av1.search.bits(m.mv.r - t.stack.mv[i].r) + av1.search.bits(m.mv.c - t.stack.mv[i].c)
+            if c < cost {
+                cost = c
+                best = i
+            }
+        }
+        write_drl(mut t, 0, best)
+        write_mv(mut t, m.mv, t.stack.mv[best])
+        stamp(mut t, x, y, n, m)
+        return
+    }
+    t.coder.sym(mut t.cdf, av1.tab.ZEROMV, if hit == 9 { 0 } else { 1 }, 2)
+    if hit == 9 { return }
+    t.coder.sym(mut t.cdf, av1.tab.REFMV + t.stack.ref_ctx * 3, if hit == 0 { 0 } else { 1 }, 2)
+    if hit > 0 { write_drl(mut t, 1, hit) }
+}
+
+// Says which entry of the predictor list is used, starting from entry `from`.
+@overflow(wrap)
+fn write_drl(mut t: Tile, from: u64, pick: u64) {
+    for i in from..from + 2 {
+        if t.stack.count <= i + 1 { return }
+        let ctx: u64 = t.stack.drl_ctx(i)
+        t.coder.sym(mut t.cdf, av1.tab.DRL + ctx * 3, if pick == i { 0 } else { 1 }, 2)
+        if pick == i { return }
+    }
+}
+
+// Writes decision `k` of the reference choice; `lean` compares the neighbours' use of either side.
+@overflow(wrap)
+fn write_ref(mut t: Tile, k: u64, lean: i64, bit: u64) {
+    let ctx: u64 = if lean < 0 { 0 } else if lean == 0 { 1 } else { 2 }
+    t.coder.sym(mut t.cdf, av1.tab.SINGLE_REF + (ctx * 6 + k) * 3, bit, 2)
+}
+
+@overflow(wrap)
+fn write_mv(mut t: Tile, v: av1.picture.Mv, p: av1.picture.Mv) {
+    let r: i32 = v.r - p.r
+    let c: i32 = v.c - p.c
+    t.coder.sym(mut t.cdf, av1.tab.MV_JOINT, (if c != 0 { 1 } else { 0 }) + (if r != 0 { 2 } else { 0 }), 4)
+    if r != 0 { write_part(mut t, r, 0) }
+    if c != 0 { write_part(mut t, c, av1.tab.MV_CLASS1 - av1.tab.MV_CLASS0) }
+}
+
+@overflow(wrap)
+fn write_part(mut t: Tile, v: i32, o: u64) {
+    t.coder.sym(mut t.cdf, av1.tab.MV_SIGN0 + o, if v < 0 { 1 } else { 0 }, 2)
+    let z: u64 = (if v < 0 { 0 - v } else { v }).to_u64() - 1
+    let class: u64 = if z < 16 { 0 } else { log2(z) - 3 }
+    t.coder.sym(mut t.cdf, av1.tab.MV_CLASS0 + o, class, 11)
+    if class == 0 {
+        t.coder.sym(mut t.cdf, av1.tab.MV_C00 + o, z >> 3, 2)
+        t.coder.sym(mut t.cdf, av1.tab.MV_C0_FR0 + o + (z >> 3) * 5, (z >> 1) & 3, 4)
+        return
+    }
+    let d: u64 = z - (8u64 << class)
+    for i in 0..class { t.coder.sym(mut t.cdf, av1.tab.MV_BITS0 + o + i * 3, (d >> (3 + i)) & 1, 2) }
+    t.coder.sym(mut t.cdf, av1.tab.MV_FR0 + o, (d >> 1) & 3, 4)
+}
+
+fn mode_ctx(m: u8) -> u64 {
+    match m {
+        1 => 1
+        2 => 2
+        9 => 0
+        10 => 1
+        11 => 2
+        _ => 0
+    }
+}
+
+// The rest of an intra block's mode, after the luma mode itself.
+@overflow(wrap)
+fn write_intra(mut t: Tile, m: av1.mvs.Mi) {
+    let mode: u64 = m.mode.to_u64()
+    if mode == 1 || mode == 2 { t.coder.sym(mut t.cdf, av1.tab.ANGLE + (mode - 1) * 8, 3, 7) }
+    if m.size <= 5 {
+        t.coder.sym(mut t.cdf, av1.tab.UV_CFL + mode * 15, m.uv.to_u64(), 14)
+    } else {
+        t.coder.sym(mut t.cdf, av1.tab.UV + mode * 14, m.uv.to_u64(), 13)
+    }
+}
+
+// Context byte sums over `units` neighbours: whether any has levels, and the balance of DC signs.
+@overflow(wrap)
+@inline(always)
+fn look(row: Vec<u8>, at: u64, units: u64, mut some: u64, mut sign: i64) {
+    let any: u8 = 0
+    for i in 0..units {
+        let v: u8 = row[at + i]
+        any = any | v
+        if v >= 128 { sign += 1 } else if v >= 64 { sign -= 1 }
+    }
+    if any != 0 { some += 1 }
+}
+
+// Records a context byte, with zeros past the frame's edge.
+@overflow(wrap)
+fn mark(mut row: Vec<u8>, at: u64, units: u64, inside: u64, v: u8) {
+    for i in 0..units { row[at + i] = if i < inside { v } else { 0 } }
+}
+
+@overflow(wrap)
+fn write_coefs(mut t: Tile, j: Job, x: u64, y: u64, n: u64, m: av1.mvs.Mi) {
+    let x4: u64 = x / 4
+    let y4: u64 = (y & 63) / 4
+    let u: u64 = n / 4
+    if m.skip {
+        mark(mut t.top_y, x4, u, u, 0)
+        mark(mut t.left_y, y4, u, u, 0)
+        mark(mut t.top_u, x4 / 2, u / 2, u / 2, 0)
+        mark(mut t.left_u, y4 / 2, u / 2, u / 2, 0)
+        mark(mut t.top_v, x4 / 2, u / 2, u / 2, 0)
+        mark(mut t.left_v, y4 / 2, u / 2, u / 2, 0)
+        return
+    }
+    let b: Blk = t.blk[cell(t, x, y)]
+    let z: u64 = zorder(x, y)
+    let size: u64 = log2(n) - 2
+    // Whole 4x4 units left before the frame's edge.
+    let wide: u64 = (j.w8 - x) / 4
+    let tall: u64 = (j.h8 - y) / 4
+    let some: u64 = 0
+    let sign: i64 = 0
+    look(t.top_y, x4, u, mut some, mut sign)
+    look(t.left_y, y4, u, mut some, mut sign)
+    let v: u8 = 0
+    t.coder.sym(mut t.cdf, av1.tab.TXB_SKIP + size * 39, if b.y == 0 { 1 } else { 0 }, 2)
+    if b.y > 0 {
+        // The transform is always a DCT.
+        if m.ref > 0 {
+            t.coder.sym(mut t.cdf, av1.tab.INTER_TX2 + size * 3, 1, 2)
+        } else if size == 2 || size == 1 && !j.key {
+            t.coder.sym(mut t.cdf, av1.tab.INTRA_TX5 + (size * 13 + m.mode.to_u64()) * 6, 1, 5)
+        } else if size == 1 {
+            t.coder.sym(mut t.cdf, av1.tab.INTRA_TX7 + (13 + m.mode.to_u64()) * 8, 1, 7)
+        }
+        v = t.levels.write(mut t.coder, mut t.cdf, t.lev[z..z + n * n], b.y.to_u64(), av1.coef.Place { size, chroma: 0, dc_ctx: sign_ctx(sign) })
+    }
+    mark(mut t.top_y, x4, u, wide, v)
+    mark(mut t.left_y, y4, u, tall, v)
+    let area: u64 = n * n / 4
+    write_chroma(mut t.levels, mut t.coder, mut t.cdf, t.lev[4096 + z / 4..4096 + z / 4 + area], b.u.to_u64(), size - 1, mut t.top_u, x4 / 2, mut t.left_u, y4 / 2, wide / 2, tall / 2)
+    write_chroma(mut t.levels, mut t.coder, mut t.cdf, t.lev[5120 + z / 4..5120 + z / 4 + area], b.v.to_u64(), size - 1, mut t.top_v, x4 / 2, mut t.left_v, y4 / 2, wide / 2, tall / 2)
+}
+
+fn sign_ctx(s: i64) -> u64 { if s == 0 { 0 } else if s < 0 { 1 } else { 2 } }
+
+@overflow(wrap)
+fn write_chroma(mut l: av1.coef.Levels, mut c: av1.rc.Coder, mut cdf: Vec<u16>, q: [i16], eob: u64, size: u64, mut top: Vec<u8>, x4: u64, mut left: Vec<u8>, y4: u64, wide: u64, tall: u64) {
+    let u: u64 = 1u64 << size
+    let some: u64 = 0
+    let sign: i64 = 0
+    look(top, x4, u, mut some, mut sign)
+    look(left, y4, u, mut some, mut sign)
+    c.sym(mut cdf, av1.tab.TXB_SKIP + (size * 13 + 7 + some) * 3, if eob == 0 { 1 } else { 0 }, 2)
+    let v: u8 = 0
+    if eob > 0 { v = l.write(mut c, mut cdf, q, eob, av1.coef.Place { size, chroma: 1, dc_ctx: sign_ctx(sign) }) }
+    mark(mut top, x4, u, wide, v)
+    mark(mut left, y4, u, tall, v)
+}

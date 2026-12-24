@@ -1,0 +1,6 @@
+/// A fast AV1 encoder: Y4M in, IVF out.
+Package {
+    name: "av1"
+    version: "0.1.0"
+    entry: "av1.main"
+}

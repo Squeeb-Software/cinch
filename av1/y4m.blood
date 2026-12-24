@@ -1,0 +1,73 @@
+// Reads the headers of Y4M video.
+namespace av1.y4m
+
+/// Why a video can't be encoded.
+@derive(Eq)
+pub struct Refused {
+    pub why: str
+}
+
+/// What comes before each frame's pixels.
+pub const MARK: str = "FRAME\n"
+
+/// Largest width and height: the most an AV1 tile can hold across, as tiles span the frame.
+pub const MAX_WIDTH: u64 = 4096
+pub const MAX_HEIGHT: u64 = 8704
+
+/// Length of the stream header with its newline, or nothing if `data` doesn't reach that far.
+pub fn header_len(data: [u8]) -> Option<u64> {
+    for i in 0..data.len() {
+        if data[i] == '\n' { return .Some(i + 1) }
+    }
+    .None
+}
+
+/// Bytes of one frame's pixels.
+pub fn frame_size(v: av1.bits.Video) -> u64 { v.width * v.height + (v.width + 1) / 2 * ((v.height + 1) / 2) * 2 }
+
+fn number(s: str) -> u64 fails { Refused } {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail Refused { why: "its header has a bad number, $s" }
+        std.Overflow { .. } => fail Refused { why: "its header has a bad number, $s" }
+    }
+}
+
+/// Parses the stream header.
+pub fn parse(line: str) -> av1.bits.Video fails { Refused } {
+    let parts: Vec<str> = line.trim().split(" ")
+    if parts[0] != "YUV4MPEG2" { fail Refused { why: "it is not Y4M" } }
+    let v = av1.bits.Video {}
+    for i in 1..parts.len() {
+        let p: str = parts[i]
+        if p.is_empty() { continue }
+        let rest: str = p[1..p.len()].clone()
+        match p.byte(0) {
+            'W' => { v.width = number(rest)? }
+            'H' => { v.height = number(rest)? }
+            'F' => {
+                let r: Vec<str> = rest.split(":")
+                if r.len() != 2 { fail Refused { why: "its frame rate is unclear" } }
+                v.rate = number(r[0])?
+                v.scale = number(r[1])?
+            }
+            'C' => {
+                let known: bool = rest == "420" || rest == "420jpeg" || rest == "420mpeg2" || rest == "420paldv"
+                if !known { fail Refused { why: "its pixel format is $rest, and only 8-bit 4:2:0 is supported" } }
+            }
+            'I' => {
+                if rest != "p" && rest != "?" { fail Refused { why: "it is interlaced" } }
+            }
+            'X' => {
+                if rest == "COLORRANGE=FULL" { v.full_range = true }
+            }
+            _ => {}
+        }
+    }
+    if v.width < 16 || v.height < 16 { fail Refused { why: "it is smaller than 16x16" } }
+    if v.width > MAX_WIDTH || v.height > MAX_HEIGHT { fail Refused { why: "it is larger than ${MAX_WIDTH}x$MAX_HEIGHT" } }
+    if v.rate == 0 || v.scale == 0 || v.rate > 0xFFFFFFFF || v.scale > 0xFFFFFFFF {
+        v.rate = 30
+        v.scale = 1
+    }
+    v
+}

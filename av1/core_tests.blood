@@ -1,0 +1,180 @@
+/// The coding tools against plain versions of themselves. `verify.py` checks whole streams with decoders.
+namespace av1
+
+// Repeatable noise.
+@derive(Copy)
+struct Noise { s: u64 = 88172645463325252 }
+
+@overflow(wrap)
+fn Noise.next(mut n: Noise, below: u64) -> u64 {
+    n.s = n.s ^ (n.s << 13)
+    n.s = n.s ^ (n.s >> 7)
+    n.s = n.s ^ (n.s << 17)
+    (n.s >> 20) % below
+}
+
+fn plane(mut n: Noise, len: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..len { v.push(n.next(256).to_u8()) }
+    v
+}
+
+// A range decoder written from the AV1 specification, section 8.2.
+struct Decoder {
+    data: Vec<u8>
+    at: u64 = 0
+    value: u64 = 0
+    range: u64 = 32768
+}
+
+fn Decoder.bit(mut d: Decoder) -> u64 {
+    let b: u64 = if d.at / 8 < d.data.len() { (d.data[d.at / 8].to_u64() >> (7 - d.at % 8)) & 1 } else { 0 }
+    d.at += 1
+    b
+}
+
+fn Decoder.start(data: Vec<u8>) -> Decoder {
+    let d = Decoder { data: data.clone() }
+    let v: u64 = 0
+    for _ in 0..15 { v = v * 2 + d.bit() }
+    d.value = 32767 ^ v
+    d
+}
+
+// Reads a symbol of `n`; `cdf` holds 32768 less the usual rising values.
+fn Decoder.sym(mut d: Decoder, cdf: [u16], n: u64) -> u64 {
+    let cur: u64 = d.range
+    let prev: u64 = cur
+    let s: u64 = 0
+    loop {
+        prev = cur
+        let f: u64 = if s == n - 1 { 0 } else { cdf[s].to_u64() }
+        cur = (((d.range >> 8) * (f >> 6)) >> 1) + 4 * (n - s - 1)
+        if d.value >= cur { break }
+        s += 1
+    }
+    d.range = prev - cur
+    d.value -= cur
+    while d.range < 32768 {
+        d.range *= 2
+        d.value = d.value * 2 + (1 ^ d.bit())
+    }
+    s
+}
+
+test "range-coded symbols read back" {
+    for seed in 1..20 {
+        let n = Noise { s: seed * 7919 }
+        let sizes: [u64; 5] = [2, 3, 4, 8, 13]
+        let cdf: Vec<u16> = []
+        for z in sizes {
+            for i in 1..z { cdf.push((32768 - 32768 * i / z).to_u16()) }
+            cdf.push(0)
+            cdf.push(0)
+        }
+        let coder = av1.rc.Coder {}
+        // Each symbol with the odds in force when it was written.
+        let wrote: Vec<(u64, u64, Vec<u16>)> = []
+        for _ in 0..n.next(3000) {
+            let k: u64 = n.next(5)
+            let at: u64 = 0
+            for i in 0..k { at += sizes[i] + 1 }
+            let z: u64 = sizes[k]
+            let odds: Vec<u16> = []
+            for i in 0..z { odds.push(cdf[at + i]) }
+            // Mostly low symbols, so that the odds become uneven.
+            let s: u64 = std.num.min(n.next(z), n.next(z))
+            wrote.push((s, z, odds))
+            coder.sym(mut cdf, at, s, z)
+        }
+        coder.finish()
+        let d = Decoder.start(coder.buf)
+        for w in wrote { assert(d.sym(w.2, w.1) == w.0) }
+    }
+}
+
+test "differences match plain sums" {
+    let n = Noise {}
+    let a: Vec<u8> = plane(mut n, 100 * 70)
+    let b: Vec<u8> = plane(mut n, 100 * 70)
+    let res: [i16; 1024] = [0; 1024]
+    for z in [4u64, 8, 16, 32, 64] {
+        let sum: u32 = 0
+        let squares: i32 = 0
+        for y in 0..z {
+            for x in 0..z {
+                let d: i32 = a[y * 100 + x + 3].to_i32() - b[y * 99 + x + 5].to_i32()
+                sum += (if d < 0 { 0 - d } else { d }).to_u32()
+                squares += d * d
+            }
+        }
+        if z >= 8 { assert(av1.pred.sad(a, 3, 100, b, 5, 99, z) == sum) }
+        if z > 32 { continue }
+        let low: i32 = 0
+        assert(av1.pred.diff(mut res, a, 3, 100, b, 5, 99, z, mut low) == squares)
+        assert(res[z * z - 1].to_i32() == a[(z - 1) * 101 + 3].to_i32() - b[(z - 1) * 100 + 5].to_i32())
+        assert(low >= 0 && low <= squares)
+    }
+}
+
+// Motion compensation as the specification has it, one pixel at a time.
+fn moved(src: [u8], at: u64, stride: u64, n: u64, fx: u64, fy: u64) -> u8 {
+    let sum: i32 = 0
+    for r in 0..8 {
+        let row: i32 = 0
+        for c in 0..8 {
+            let t: i32 = (if n <= 4 { av1.tab.FILTER4[fx * 8 + c] } else { av1.tab.FILTER8[fx * 8 + c] }).to_i32()
+            row += t * src[at + r * stride + c - 3 * stride - 3].to_i32()
+        }
+        let t: i32 = (if n <= 4 { av1.tab.FILTER4[fy * 8 + r] } else { av1.tab.FILTER8[fy * 8 + r] }).to_i32()
+        sum += t * ((row + 4) >> 3)
+    }
+    std.num.clamp((sum + 1024) >> 11, 0, 255).to_u8()
+}
+
+test "motion compensation matches the specification" {
+    let n = Noise {}
+    let src: Vec<u8> = plane(mut n, 128 * 90)
+    let dst: Vec<u8> = Vec.filled(64 * 65, 0u8)
+    for z in [4u64, 8, 16, 32, 64] {
+        for f in [(0u64, 0u64), (8, 0), (0, 6), (2, 14), (15, 1), (8, 8)] {
+            av1.pred.inter(mut dst, 0, 64, src, 128 * 8 + 8, 128, z, f.0, f.1, true)
+            for y in 0..z {
+                for x in 0..z { assert(dst[y * 64 + x] == moved(src, 128 * (8 + y) + 8 + x, 128, z, f.0, f.1)) }
+            }
+        }
+    }
+}
+
+test "a finely quantised block survives the transform" {
+    let n = Noise {}
+    for z in [4u64, 8, 16, 32] {
+        let w = av1.dct.Work {}
+        let want: Vec<i32> = []
+        let energy: f32 = 0.0
+        for i in 0..z * z {
+            let v: i32 = n.next(101).to_i32() - 50
+            want.push(v)
+            w.res[i] = v.to_i16()
+            energy += (v * v).to_f32()
+        }
+        let lev: Vec<i16> = Vec.filled(1024, 0i16)
+        let q = av1.dct.Quant { dc: 4, ac: 4, round: 0.5 }
+        let c: av1.dct.Coded = av1.dct.forward(mut w, mut lev, 0, z, q, energy, energy)
+        assert(c.eob > z * z / 2 && c.eob <= z * z)
+        let out: Vec<u8> = Vec.filled(z * z + 64, 128u8)
+        av1.dct.inverse(mut w, mut out, 0, z, z, c.eob)
+        for i in 0..z * z {
+            let d: i32 = out[i].to_i32() - 128 - want[i]
+            assert(d >= -2 && d <= 2)
+        }
+    }
+}
+
+test "a flat difference is left alone" {
+    let w = av1.dct.Work {}
+    let lev: Vec<i16> = Vec.filled(1024, 7i16)
+    let c: av1.dct.Coded = av1.dct.forward(mut w, mut lev, 0, 16, av1.dct.Quant { dc: 100, ac: 100 }, 0.0, 0.0)
+    assert(c.eob == 0)
+    assert(lev[0] == 7i16)
+}

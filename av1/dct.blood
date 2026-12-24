@@ -1,0 +1,646 @@
+// Transforms and quantisation. Coefficients are stored by column (`[x * n + y]`), so each direction
+// needs only one transpose.
+namespace av1.dct
+
+@overflow(wrap)
+@inline(always)
+fn bf(a: simd<i32, 8>, ca: i32, b: simd<i32, 8>, cb: i32) -> simd<i32, 8> {
+    (a * std.simd.i32x8.splat(ca) + b * std.simd.i32x8.splat(cb) + std.simd.i32x8.splat(2048)) >> std.simd.i32x8.splat(12)
+}
+
+// The inverse DCTs below follow the specification's butterflies, because every decoder must round alike.
+@overflow(wrap)
+@inline(always)
+fn id4(x: [simd<i32, 8>; 4]) -> [simd<i32, 8>; 4] {
+    let a = bf(x[0], 2896, x[2], 2896)
+    let b = bf(x[0], 2896, x[2], -2896)
+    let c = bf(x[1], 1567, x[3], -3784)
+    let d = bf(x[1], 3784, x[3], 1567)
+    [a + d, b + c, b - c, a - d]
+}
+
+@overflow(wrap)
+@inline(always)
+fn id8(x: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let e = id4([x[0], x[2], x[4], x[6]])
+    let t4 = bf(x[1], 799, x[7], -4017)
+    let t7 = bf(x[1], 4017, x[7], 799)
+    let t5 = bf(x[5], 3406, x[3], -2276)
+    let t6 = bf(x[5], 2276, x[3], 3406)
+    let s4 = t4 + t5
+    let s5 = t4 - t5
+    let s6 = t7 - t6
+    let s7 = t7 + t6
+    let u5 = bf(s6, 2896, s5, -2896)
+    let u6 = bf(s6, 2896, s5, 2896)
+    [e[0] + s7, e[1] + u6, e[2] + u5, e[3] + s4, e[3] - s4, e[2] - u5, e[1] - u6, e[0] - s7]
+}
+
+@overflow(wrap)
+@inline(always)
+fn id16(x: [simd<i32, 8>; 16]) -> [simd<i32, 8>; 16] {
+    let e = id8([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14]])
+    let a8 = bf(x[1], 401, x[15], -4076)
+    let a15 = bf(x[1], 4076, x[15], 401)
+    let a9 = bf(x[9], 3166, x[7], -2598)
+    let a14 = bf(x[9], 2598, x[7], 3166)
+    let a10 = bf(x[5], 1931, x[11], -3612)
+    let a13 = bf(x[5], 3612, x[11], 1931)
+    let a11 = bf(x[13], 3920, x[3], -1189)
+    let a12 = bf(x[13], 1189, x[3], 3920)
+    let b8 = a8 + a9
+    let b9 = a8 - a9
+    let b10 = a11 - a10
+    let b11 = a11 + a10
+    let b12 = a12 + a13
+    let b13 = a12 - a13
+    let b14 = a15 - a14
+    let b15 = a15 + a14
+    let c9 = bf(b14, 1567, b9, -3784)
+    let c14 = bf(b14, 3784, b9, 1567)
+    let c10 = bf(b13, -3784, b10, -1567)
+    let c13 = bf(b13, 1567, b10, -3784)
+    let d8 = b8 + b11
+    let d11 = b8 - b11
+    let d9 = c9 + c10
+    let d10 = c9 - c10
+    let d12 = b15 - b12
+    let d15 = b15 + b12
+    let d13 = c14 - c13
+    let d14 = c14 + c13
+    let f10 = bf(d13, 2896, d10, -2896)
+    let f13 = bf(d13, 2896, d10, 2896)
+    let f11 = bf(d12, 2896, d11, -2896)
+    let f12 = bf(d12, 2896, d11, 2896)
+    [
+        e[0] + d15, e[1] + d14, e[2] + f13, e[3] + f12, e[4] + f11, e[5] + f10, e[6] + d9, e[7] + d8
+        e[7] - d8, e[6] - d9, e[5] - f10, e[4] - f11, e[3] - f12, e[2] - f13, e[1] - d14, e[0] - d15
+    ]
+}
+
+@overflow(wrap)
+@inline(always)
+fn id32(x: [simd<i32, 8>; 32]) -> [simd<i32, 8>; 32] {
+    let e = id16([
+        x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14], x[16], x[18], x[20], x[22], x[24], x[26], x[28], x[30]
+    ])
+    let a16 = bf(x[1], 201, x[31], -4091)
+    let a31 = bf(x[1], 4091, x[31], 201)
+    let a17 = bf(x[17], 3035, x[15], -2751)
+    let a30 = bf(x[17], 2751, x[15], 3035)
+    let a18 = bf(x[9], 1751, x[23], -3703)
+    let a29 = bf(x[9], 3703, x[23], 1751)
+    let a19 = bf(x[25], 3857, x[7], -1380)
+    let a28 = bf(x[25], 1380, x[7], 3857)
+    let a20 = bf(x[5], 995, x[27], -3973)
+    let a27 = bf(x[5], 3973, x[27], 995)
+    let a21 = bf(x[21], 3513, x[11], -2106)
+    let a26 = bf(x[21], 2106, x[11], 3513)
+    let a22 = bf(x[13], 2440, x[19], -3290)
+    let a25 = bf(x[13], 3290, x[19], 2440)
+    let a23 = bf(x[29], 4052, x[3], -601)
+    let a24 = bf(x[29], 601, x[3], 4052)
+    let b16 = a16 + a17
+    let b17 = a16 - a17
+    let b18 = a19 - a18
+    let b19 = a19 + a18
+    let b20 = a20 + a21
+    let b21 = a20 - a21
+    let b22 = a23 - a22
+    let b23 = a23 + a22
+    let b24 = a24 + a25
+    let b25 = a24 - a25
+    let b26 = a27 - a26
+    let b27 = a27 + a26
+    let b28 = a28 + a29
+    let b29 = a28 - a29
+    let b30 = a31 - a30
+    let b31 = a31 + a30
+    let c17 = bf(b30, 799, b17, -4017)
+    let c30 = bf(b30, 4017, b17, 799)
+    let c18 = bf(b29, -4017, b18, -799)
+    let c29 = bf(b29, 799, b18, -4017)
+    let c21 = bf(b26, 3406, b21, -2276)
+    let c26 = bf(b26, 2276, b21, 3406)
+    let c22 = bf(b25, -2276, b22, -3406)
+    let c25 = bf(b25, 3406, b22, -2276)
+    let d16 = b16 + b19
+    let d19 = b16 - b19
+    let d17 = c17 + c18
+    let d18 = c17 - c18
+    let d20 = b23 - b20
+    let d23 = b23 + b20
+    let d21 = c22 - c21
+    let d22 = c22 + c21
+    let d24 = b24 + b27
+    let d27 = b24 - b27
+    let d25 = c25 + c26
+    let d26 = c25 - c26
+    let d28 = b31 - b28
+    let d31 = b31 + b28
+    let d29 = c30 - c29
+    let d30 = c30 + c29
+    let f18 = bf(d29, 1567, d18, -3784)
+    let f29 = bf(d29, 3784, d18, 1567)
+    let f19 = bf(d28, 1567, d19, -3784)
+    let f28 = bf(d28, 3784, d19, 1567)
+    let f20 = bf(d27, -3784, d20, -1567)
+    let f27 = bf(d27, 1567, d20, -3784)
+    let f21 = bf(d26, -3784, d21, -1567)
+    let f26 = bf(d26, 1567, d21, -3784)
+    let g16 = d16 + d23
+    let g23 = d16 - d23
+    let g17 = d17 + d22
+    let g22 = d17 - d22
+    let g18 = f18 + f21
+    let g21 = f18 - f21
+    let g19 = f19 + f20
+    let g20 = f19 - f20
+    let g24 = d31 - d24
+    let g31 = d31 + d24
+    let g25 = d30 - d25
+    let g30 = d30 + d25
+    let g26 = f29 - f26
+    let g29 = f29 + f26
+    let g27 = f28 - f27
+    let g28 = f28 + f27
+    let h20 = bf(g27, 2896, g20, -2896)
+    let h27 = bf(g27, 2896, g20, 2896)
+    let h21 = bf(g26, 2896, g21, -2896)
+    let h26 = bf(g26, 2896, g21, 2896)
+    let h22 = bf(g25, 2896, g22, -2896)
+    let h25 = bf(g25, 2896, g22, 2896)
+    let h23 = bf(g24, 2896, g23, -2896)
+    let h24 = bf(g24, 2896, g23, 2896)
+    [
+        e[0] + g31, e[1] + g30, e[2] + g29, e[3] + g28, e[4] + h27, e[5] + h26, e[6] + h25, e[7] + h24
+        e[8] + h23, e[9] + h22, e[10] + h21, e[11] + h20, e[12] + g19, e[13] + g18, e[14] + g17, e[15] + g16
+        e[15] - g16, e[14] - g17, e[13] - g18, e[12] - g19, e[11] - h20, e[10] - h21, e[9] - h22, e[8] - h23
+        e[7] - h24, e[6] - h25, e[5] - h26, e[4] - h27, e[3] - g28, e[2] - g29, e[1] - g30, e[0] - g31
+    ]
+}
+
+// Inverse DCT of eight columns at `at`, stride `n`. Rows from `nz` on are known to be zero.
+@overflow(wrap)
+@inline(always)
+fn icols(mut o: [i32; 1024], a: [i32; 1024], n: u64, nz: u64, at: u64, round: i32, shift: i32) {
+    let zero = std.simd.i32x8.splat(0)
+    let rnd = std.simd.i32x8.splat(round)
+    let sh = std.simd.i32x8.splat(shift)
+    if n == 4 {
+        let x = [zero; 4]
+        for i in 0..4 { x[i] = std.simd.i32x8.load_slice(a, i * 4) }
+        let y = id4(x)
+        for i in 0..4 { ((y[i] + rnd) >> sh).store_slice(mut o, i * 8) }
+    } else if n == 8 {
+        let x = [zero; 8]
+        for i in 0..nz { x[i] = std.simd.i32x8.load_slice(a, i * 8 + at) }
+        let y = id8(x)
+        for i in 0..8 { ((y[i] + rnd) >> sh).store_slice(mut o, i * 8 + at) }
+    } else if n == 16 {
+        let x = [zero; 16]
+        for i in 0..nz { x[i] = std.simd.i32x8.load_slice(a, i * 16 + at) }
+        let y = id16(x)
+        for i in 0..16 { ((y[i] + rnd) >> sh).store_slice(mut o, i * 16 + at) }
+    } else {
+        let x = [zero; 32]
+        for i in 0..nz { x[i] = std.simd.i32x8.load_slice(a, i * 32 + at) }
+        let y = id32(x)
+        for i in 0..32 { ((y[i] + rnd) >> sh).store_slice(mut o, i * 32 + at) }
+    }
+}
+
+// Transposes the 4x4 block at `s` (stride `sn`) into `d` (stride `dn`).
+@overflow(wrap)
+@inline(always)
+fn flip4(mut o: [i32; 1024], d: u64, dn: u64, a: [i32; 1024], s: u64, sn: u64) {
+    let r0 = std.simd.i32x4.load_slice(a, s)
+    let r1 = std.simd.i32x4.load_slice(a, s + sn)
+    let r2 = std.simd.i32x4.load_slice(a, s + 2 * sn)
+    let r3 = std.simd.i32x4.load_slice(a, s + 3 * sn)
+    let t0 = std.simd.i32x4.from_array([r0.lane(0), r1.lane(0), r0.lane(1), r1.lane(1)])
+    let t1 = std.simd.i32x4.from_array([r2.lane(0), r3.lane(0), r2.lane(1), r3.lane(1)])
+    let t2 = std.simd.i32x4.from_array([r0.lane(2), r1.lane(2), r0.lane(3), r1.lane(3)])
+    let t3 = std.simd.i32x4.from_array([r2.lane(2), r3.lane(2), r2.lane(3), r3.lane(3)])
+    std.simd.i32x4.from_array([t0.lane(0), t0.lane(1), t1.lane(0), t1.lane(1)]).store_slice(mut o, d)
+    std.simd.i32x4.from_array([t0.lane(2), t0.lane(3), t1.lane(2), t1.lane(3)]).store_slice(mut o, d + dn)
+    std.simd.i32x4.from_array([t2.lane(0), t2.lane(1), t3.lane(0), t3.lane(1)]).store_slice(mut o, d + 2 * dn)
+    std.simd.i32x4.from_array([t2.lane(2), t2.lane(3), t3.lane(2), t3.lane(3)]).store_slice(mut o, d + 3 * dn)
+}
+
+@overflow(wrap)
+@inline(always)
+fn fflip4(mut o: [f32; 1024], d: u64, dn: u64, a: [f32; 1024], s: u64, sn: u64) {
+    let r0 = std.simd.f32x4.load_slice(a, s)
+    let r1 = std.simd.f32x4.load_slice(a, s + sn)
+    let r2 = std.simd.f32x4.load_slice(a, s + 2 * sn)
+    let r3 = std.simd.f32x4.load_slice(a, s + 3 * sn)
+    let t0 = std.simd.f32x4.from_array([r0.lane(0), r1.lane(0), r0.lane(1), r1.lane(1)])
+    let t1 = std.simd.f32x4.from_array([r2.lane(0), r3.lane(0), r2.lane(1), r3.lane(1)])
+    let t2 = std.simd.f32x4.from_array([r0.lane(2), r1.lane(2), r0.lane(3), r1.lane(3)])
+    let t3 = std.simd.f32x4.from_array([r2.lane(2), r3.lane(2), r2.lane(3), r3.lane(3)])
+    std.simd.f32x4.from_array([t0.lane(0), t0.lane(1), t1.lane(0), t1.lane(1)]).store_slice(mut o, d)
+    std.simd.f32x4.from_array([t0.lane(2), t0.lane(3), t1.lane(2), t1.lane(3)]).store_slice(mut o, d + dn)
+    std.simd.f32x4.from_array([t2.lane(0), t2.lane(1), t3.lane(0), t3.lane(1)]).store_slice(mut o, d + 2 * dn)
+    std.simd.f32x4.from_array([t2.lane(2), t2.lane(3), t3.lane(2), t3.lane(3)]).store_slice(mut o, d + 3 * dn)
+}
+
+/// Working memory for one block's transforms.
+pub struct Work {
+    a: [i32; 1024] = [0; 1024]
+    b: [i32; 1024] = [0; 1024]
+    fa: [f32; 1024] = [0.0; 1024]
+    fb: [f32; 1024] = [0.0; 1024]
+    /// Residual, `n` pixels to a row.
+    pub res: [i16; 1024] = [0; 1024]
+    /// Dequantised coefficients.
+    pub deq: [i32; 1024] = [0; 1024]
+}
+
+// Adds the residual in `a` (columns' output, shifted) to the prediction in `dst`.
+@overflow(wrap)
+@inline(always)
+fn add_out(mut dst: [u8], at: u64, stride: u64, a: [i32; 1024], n: u64) {
+    if n == 4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                let v: i32 = dst[at + y * stride + x].to_i32() + a[y * 8 + x]
+                dst[at + y * stride + x] = (if v < 0 { 0i32 } else if v > 255 { 255i32 } else { v }).to_u8()
+            }
+        }
+        return
+    }
+    for y in 0..n {
+        for x in 0..n / 8 {
+            let o: u64 = at + y * stride + x * 8
+            let p = std.simd.i32x8.load_slice(a, y * n + x * 8)
+            let d = std.simd.u8x16.load_slice(dst, o)
+            let q = std.simd.i32x8.from_array([
+                d.lane(0).to_i32(), d.lane(1).to_i32(), d.lane(2).to_i32(), d.lane(3).to_i32()
+                d.lane(4).to_i32(), d.lane(5).to_i32(), d.lane(6).to_i32(), d.lane(7).to_i32()
+            ])
+            let v = std.simd.i32x8.max(std.simd.i32x8.min(q + p, std.simd.i32x8.splat(255)), std.simd.i32x8.splat(0))
+            std.simd.u8x16.from_array([
+                v.lane(0).to_u8(), v.lane(1).to_u8(), v.lane(2).to_u8(), v.lane(3).to_u8()
+                v.lane(4).to_u8(), v.lane(5).to_u8(), v.lane(6).to_u8(), v.lane(7).to_u8()
+                d.lane(8), d.lane(9), d.lane(10), d.lane(11), d.lane(12), d.lane(13), d.lane(14), d.lane(15)
+            ]).store_slice(mut dst, o)
+        }
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn inv_n(mut w: Work, mut dst: [u8], at: u64, stride: u64, n: u64, nz: u64) {
+    let shift: i32 = if n == 4 { 0i32 } else if n == 8 { 1i32 } else { 2i32 }
+    let round: i32 = if n == 4 { 0i32 } else { 1i32 << (shift - 1) }
+    if n == 4 {
+        icols(mut w.a, w.deq, 4, 4, 0, round, shift)
+        flip4(mut w.b, 0, 4, w.a, 0, 8)
+        icols(mut w.a, w.b, 4, 4, 0, 8, 4)
+    } else {
+        let groups: u64 = (nz + 7) / 8
+        for g in 0..groups {
+            icols(mut w.a, w.deq, n, nz, g * 8, round, shift)
+        }
+        for y in 0..groups * 2 {
+            for x in 0..n / 4 {
+                flip4(mut w.b, y * 4 * n + x * 4, n, w.a, x * 4 * n + y * 4, n)
+            }
+        }
+        for g in 0..n / 8 {
+            icols(mut w.a, w.b, n, nz, g * 8, 8, 4)
+        }
+    }
+    add_out(mut dst, at, stride, w.a, n)
+}
+
+@inline(never)
+fn inv4(mut w: Work, mut dst: [u8], at: u64, stride: u64) { inv_n(mut w, mut dst, at, stride, 4, 4) }
+@inline(never)
+fn inv8(mut w: Work, mut dst: [u8], at: u64, stride: u64) { inv_n(mut w, mut dst, at, stride, 8, 8) }
+@inline(never)
+fn inv8s(mut w: Work, mut dst: [u8], at: u64, stride: u64) { inv_n(mut w, mut dst, at, stride, 8, 4) }
+@inline(never)
+fn inv16(mut w: Work, mut dst: [u8], at: u64, stride: u64) { inv_n(mut w, mut dst, at, stride, 16, 16) }
+@inline(never)
+fn inv16m(mut w: Work, mut dst: [u8], at: u64, stride: u64) { inv_n(mut w, mut dst, at, stride, 16, 8) }
+@inline(never)
+fn inv16s(mut w: Work, mut dst: [u8], at: u64, stride: u64) { inv_n(mut w, mut dst, at, stride, 16, 4) }
+@inline(never)
+fn inv32(mut w: Work, mut dst: [u8], at: u64, stride: u64) { inv_n(mut w, mut dst, at, stride, 32, 32) }
+@inline(never)
+fn inv32m(mut w: Work, mut dst: [u8], at: u64, stride: u64) { inv_n(mut w, mut dst, at, stride, 32, 16) }
+@inline(never)
+fn inv32s(mut w: Work, mut dst: [u8], at: u64, stride: u64) { inv_n(mut w, mut dst, at, stride, 32, 8) }
+
+// A block with only a DC coefficient moves every pixel by the same amount.
+@overflow(wrap)
+fn inv_dc(dc: i32, mut dst: [u8], at: u64, stride: u64, n: u64) {
+    let shift: i32 = if n == 4 { 0i32 } else if n == 8 { 1i32 } else { 2i32 }
+    let round: i32 = if n == 4 { 0i32 } else { 1i32 << (shift - 1) }
+    let a: i32 = (((dc * 2896 + 2048) >> 12) + round) >> shift
+    let v: i32 = (((a * 2896 + 2048) >> 12) + 8) >> 4
+    let up = std.simd.u8x16.splat(std.num.clamp(v, 0, 255).to_u8())
+    let down = std.simd.u8x16.splat(std.num.clamp(0 - v, 0, 255).to_u8())
+    if n >= 16 {
+        for y in 0..n {
+            for x in 0..n / 16 {
+                let o: u64 = at + y * stride + x * 16
+                std.simd.u8x16.sat_sub(std.simd.u8x16.sat_add(std.simd.u8x16.load_slice(dst, o), up), down).store_slice(mut dst, o)
+            }
+        }
+        return
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let p: i32 = dst[at + y * stride + x].to_i32() + v
+            dst[at + y * stride + x] = (if p < 0 { 0i32 } else if p > 255 { 255i32 } else { p }).to_u8()
+        }
+    }
+}
+
+/// Adds the inverse DCT of `w.deq` to `dst`. `eob` counts the coefficients in scan order.
+pub fn inverse(mut w: Work, mut dst: [u8], at: u64, stride: u64, n: u64, eob: u64) {
+    if eob == 1 {
+        inv_dc(w.deq[0], mut dst, at, stride, n)
+        return
+    }
+    // The first 10 scan positions lie within 4x4, the first 36 within 8x8 and the first 136 within 16x16.
+    if n == 4 {
+        inv4(mut w, mut dst, at, stride)
+    } else if n == 8 {
+        if eob <= 10 { inv8s(mut w, mut dst, at, stride) } else { inv8(mut w, mut dst, at, stride) }
+    } else if n == 16 {
+        if eob <= 10 {
+            inv16s(mut w, mut dst, at, stride)
+        } else if eob <= 36 {
+            inv16m(mut w, mut dst, at, stride)
+        } else {
+            inv16(mut w, mut dst, at, stride)
+        }
+    } else if eob <= 36 {
+        inv32s(mut w, mut dst, at, stride)
+    } else if eob <= 136 {
+        inv32m(mut w, mut dst, at, stride)
+    } else {
+        inv32(mut w, mut dst, at, stride)
+    }
+}
+
+// Forward DCTs, in floating point: only the inverse has to be exact.
+@inline(always)
+fn fd4(x: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let a0 = x[0] + x[3]
+    let a1 = x[1] + x[2]
+    let b0 = x[0] - x[3]
+    let b1 = x[1] - x[2]
+    let r = std.simd.f32x8.splat(0.70710678)
+    let c = std.simd.f32x8.splat(0.92387953)
+    let s = std.simd.f32x8.splat(0.38268343)
+    [(a0 + a1) * r, std.simd.f32x8.fma(b0, c, b1 * s), (a0 - a1) * r, b0 * s - b1 * c]
+}
+
+@inline(always)
+fn fd8(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let e = fd4([x[0] + x[7], x[1] + x[6], x[2] + x[5], x[3] + x[4]])
+    let b = [x[0] - x[7], x[1] - x[6], x[2] - x[5], x[3] - x[4]]
+    let o = [b[0]; 4]
+    for k in 0..4 {
+        let s = b[0] * std.simd.f32x8.splat(av1.tab.ODD4[k * 4])
+        for i in 1..4 { s = std.simd.f32x8.fma(b[i], std.simd.f32x8.splat(av1.tab.ODD4[k * 4 + i]), s) }
+        o[k] = s
+    }
+    [e[0], o[0], e[1], o[1], e[2], o[2], e[3], o[3]]
+}
+
+// Only the first `keep` outputs are computed; the others are left as they are.
+@overflow(wrap)
+@inline(always)
+fn fd16(x: [simd<f32, 8>; 16], keep: u64) -> [simd<f32, 8>; 16] {
+    let a = [x[0]; 8]
+    let b = [x[0]; 8]
+    for i in 0..8 {
+        a[i] = x[i] + x[15 - i]
+        b[i] = x[i] - x[15 - i]
+    }
+    let e = fd8(a)
+    let y = [x[0]; 16]
+    for k in 0..keep / 2 {
+        let s = b[0] * std.simd.f32x8.splat(av1.tab.ODD8[k * 8])
+        for i in 1..8 { s = std.simd.f32x8.fma(b[i], std.simd.f32x8.splat(av1.tab.ODD8[k * 8 + i]), s) }
+        y[2 * k] = e[k]
+        y[2 * k + 1] = s
+    }
+    y
+}
+
+// The first `keep` outputs of a 32-point DCT.
+@overflow(wrap)
+@inline(always)
+fn fd32(x: [simd<f32, 8>; 32], keep: u64) -> [simd<f32, 8>; 32] {
+    let a = [x[0]; 16]
+    let b = [x[0]; 16]
+    for i in 0..16 {
+        a[i] = x[i] + x[31 - i]
+        b[i] = x[i] - x[31 - i]
+    }
+    let e = fd16(a, keep / 2)
+    let y = [x[0]; 32]
+    for k in 0..keep / 2 {
+        let s = b[0] * std.simd.f32x8.splat(av1.tab.ODD16[k * 16])
+        for i in 1..16 { s = std.simd.f32x8.fma(b[i], std.simd.f32x8.splat(av1.tab.ODD16[k * 16 + i]), s) }
+        y[2 * k] = e[k]
+        y[2 * k + 1] = s
+    }
+    y
+}
+
+// Forward DCT of eight columns at `at`, stride `n` (8 when `n` is 4).
+@overflow(wrap)
+@inline(always)
+fn fcols(mut o: [f32; 1024], a: [f32; 1024], n: u64, at: u64, keep: u64) {
+    if n == 4 {
+        let x = [std.simd.f32x8.splat(0.0); 4]
+        for i in 0..4 { x[i] = std.simd.f32x8.load_slice(a, i * 8) }
+        let y = fd4(x)
+        for i in 0..4 { y[i].store_slice(mut o, i * 8) }
+    } else if n == 8 {
+        let x = [std.simd.f32x8.splat(0.0); 8]
+        for i in 0..8 { x[i] = std.simd.f32x8.load_slice(a, i * 8 + at) }
+        let y = fd8(x)
+        for i in 0..8 { y[i].store_slice(mut o, i * 8 + at) }
+    } else if n == 16 {
+        let x = [std.simd.f32x8.splat(0.0); 16]
+        for i in 0..16 { x[i] = std.simd.f32x8.load_slice(a, i * 16 + at) }
+        let y = fd16(x, 16)
+        for i in 0..16 { y[i].store_slice(mut o, i * 16 + at) }
+    } else {
+        let x = [std.simd.f32x8.splat(0.0); 32]
+        for i in 0..32 { x[i] = std.simd.f32x8.load_slice(a, i * 32 + at) }
+        let y = fd32(x, keep)
+        for i in 0..keep { y[i].store_slice(mut o, i * 32 + at) }
+    }
+}
+
+// Forward transform of `w.res` into `w.fb`, stored by column. Only the `keep` lowest frequencies each way
+// are computed.
+@overflow(wrap)
+@inline(always)
+fn fwd_n(mut w: Work, n: u64, keep: u64) {
+    if n == 4 {
+        for y in 0..4 {
+            std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(w.res, y * 4))).store_slice(mut w.fa, y * 8)
+        }
+        fcols(mut w.fb, w.fa, 4, 0, 4)
+        fflip4(mut w.fa, 0, 8, w.fb, 0, 8)
+        fcols(mut w.fb, w.fa, 4, 0, 4)
+        for x in 1..4 {
+            for y in 0..4 { w.fb[x * 4 + y] = w.fb[x * 8 + y] }
+        }
+        return
+    }
+    let i: u64 = 0
+    while i < n * n {
+        std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(w.res, i))).store_slice(mut w.fa, i)
+        i += 8
+    }
+    for g in 0..n / 8 { fcols(mut w.fb, w.fa, n, g * 8, keep) }
+    for y in 0..keep / 4 {
+        for x in 0..n / 4 { fflip4(mut w.fa, x * 4 * n + y * 4, n, w.fb, y * 4 * n + x * 4, n) }
+    }
+    for g in 0..keep / 8 { fcols(mut w.fb, w.fa, n, g * 8, keep) }
+}
+
+@inline(never)
+fn fwd4(mut w: Work) { fwd_n(mut w, 4, 4) }
+@inline(never)
+fn fwd8(mut w: Work) { fwd_n(mut w, 8, 8) }
+@inline(never)
+fn fwd16(mut w: Work) { fwd_n(mut w, 16, 16) }
+@inline(never)
+fn fwd32(mut w: Work) { fwd_n(mut w, 32, 32) }
+@inline(never)
+fn fwd32s(mut w: Work) { fwd_n(mut w, 32, 16) }
+
+/// Quantiser for one plane type.
+@derive(Copy)
+pub struct Quant {
+    pub dc: i32 = 0
+    pub ac: i32 = 0
+    /// Rounding offset: below one half, small coefficients become zero.
+    pub round: f32 = 0.4
+    /// Estimated bits for each nonzero coefficient, and for each position up to the last.
+    pub some: f32 = 2.5
+    pub each: f32 = 0.25
+    /// Mean square error, in squared steps, below which a large block is left as predicted.
+    pub flat: f32 = 0.08
+    /// The same for the energy of its 8x8 means, over the whole block.
+    pub low: f32 = 0.5
+}
+
+/// What quantising a block gave.
+@derive(Copy)
+pub struct Coded {
+    pub eob: u64 = 0
+    /// Squared error in pixel units.
+    pub dist: f32 = 0.0
+    /// Estimated size in bits.
+    pub bits: f32 = 0.0
+}
+
+/// Transforms and quantises `w.res`, whose squares add up to `energy`. Levels go to `lev[at..]` and
+/// dequantised values to `w.deq`; neither is touched when every level is zero.
+@overflow(wrap)
+pub fn forward(mut w: Work, mut lev: [i16], at: u64, n: u64, q: Quant, energy: f32, low: f32) -> Coded {
+    // No coefficient can be larger than all of them together.
+    let need: f32 = (1.0 - q.round) * q.dc.to_f32() / 8.0
+    if energy < need * need { return Coded { dist: energy } }
+    let one: f32 = q.ac.to_f32() / 8.0
+    if n >= 16 && low < q.low * one * one && energy < q.flat * one * one * (n * n).to_f32() { return Coded { dist: energy } }
+    // Coarse quantisers leave nothing of a 32x32 block's upper frequencies.
+    let keep: u64 = if n == 32 && q.ac > 70 { 16 } else { n }
+    if n == 4 {
+        fwd4(mut w)
+    } else if n == 8 {
+        fwd8(mut w)
+    } else if n == 16 {
+        fwd16(mut w)
+    } else if keep == 16 {
+        fwd32s(mut w)
+    } else {
+        fwd32(mut w)
+    }
+    quantise(mut w, mut lev, at, n, keep, q, energy)
+}
+
+@overflow(wrap)
+@inline(never)
+fn quantise(mut w: Work, mut lev: [i16], at: u64, n: u64, keep: u64, q: Quant, energy: f32) -> Coded {
+    // An orthonormal DCT is `2 / n` times ours, and AV1's levels are 8 of those per step.
+    let scale: f32 = 16.0 / n.to_f32()
+    let ac: f32 = scale / q.ac.to_f32()
+    let dc: f32 = scale / q.dc.to_f32()
+    let mul = std.simd.f32x8.from_array([dc, ac, ac, ac, ac, ac, ac, ac])
+    let step = std.simd.i32x8.from_array([q.dc, q.ac, q.ac, q.ac, q.ac, q.ac, q.ac, q.ac])
+    // Squared error weighs by the step size.
+    let ratio: f32 = q.dc.to_f32() / q.ac.to_f32()
+    let wt = std.simd.f32x8.from_array([ratio * ratio, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let half = if n == 32 { std.simd.i32x8.splat(1) } else { std.simd.i32x8.splat(0) }
+    let scan: u64 = if n == 4 { 0 } else if n == 8 { 16 } else if n == 16 { 80 } else { 336 }
+    let rnd = std.simd.f32x8.splat(q.round)
+    let least = std.simd.f32x8.splat(1.0 - q.round)
+    let izero = std.simd.i32x8.splat(0)
+    let fzero = std.simd.f32x8.splat(0.0)
+    let gain = fzero
+    let cost = fzero
+    let last = izero
+    let any: bool = false
+    // Columns looked at, and their length; a 4x4 block is taken as two of eight.
+    let used: u64 = if n == 4 { 2 } else { keep }
+    let tall: u64 = std.num.max(keep, 8)
+    let apart: u64 = std.num.max(n, 8)
+    for x in 0..used {
+        let i: u64 = x * apart
+        while i < x * apart + tall {
+            let c = std.simd.f32x8.load_slice(w.fb, i)
+            let m = std.simd.f32x8.abs(c) * mul
+            if std.simd.boolx8.any(m >= least) {
+                if !any {
+                    any = true
+                    std.slice.fill(mut lev[at..at + n * n], 0)
+                    std.slice.fill(mut w.deq[0..n * n], 0)
+                }
+                let neg = c < fzero
+                let l = std.simd.f32x8.to_i32(m + rnd)
+                let lf = std.simd.i32x8.to_f32(l)
+                let d = m - lf
+                gain = gain + (m * m - d * d) * wt
+                let some = l > izero
+                last = std.simd.i32x8.max(last, std.simd.i32x8.select(some, std.simd.i32x8.load_slice(av1.tab.ISCAN, scan + i), izero))
+                cost = cost + std.simd.f32x8.select(some, std.simd.f32x8.min(lf, std.simd.f32x8.splat(12.0)) + std.simd.f32x8.splat(q.some), fzero)
+                let r = (l * step) >> half
+                std.simd.i32x8.select(neg, izero - r, r).store_slice(mut w.deq, i)
+                let s = std.simd.i32x8.select(neg, izero - l, l)
+                std.simd.i16x8.from_array([
+                    s.lane(0).to_i16(), s.lane(1).to_i16(), s.lane(2).to_i16(), s.lane(3).to_i16()
+                    s.lane(4).to_i16(), s.lane(5).to_i16(), s.lane(6).to_i16(), s.lane(7).to_i16()
+                ]).store_slice(mut lev, at + i)
+            }
+            mul = std.simd.f32x8.splat(ac)
+            step = std.simd.i32x8.splat(q.ac)
+            wt = std.simd.f32x8.splat(1.0)
+            i += 8
+        }
+    }
+    if !any { return Coded { dist: energy } }
+    let eob: u64 = 0
+    let lanes = last.to_array()
+    for k in 0..8 { eob = std.num.max(eob, lanes[k].to_u64()) }
+    let unit: f32 = q.ac.to_f32() * q.ac.to_f32() / 64.0
+    Coded {
+        eob
+        dist: std.num.max(energy - std.simd.f32x8.reduce_add(gain) * unit, 0.0)
+        bits: std.simd.f32x8.reduce_add(cost) + q.each * eob.to_f32() + 3.0
+    }
+}

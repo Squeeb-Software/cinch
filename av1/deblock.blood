@@ -1,0 +1,343 @@
+// The deblocking filter. Edges in one direction never touch the same pixels, so they can be filtered in
+// any order: tiles do their own, and the edges between tiles follow once the frame is assembled.
+namespace av1.deblock
+
+/// Filter strength.
+@derive(Copy)
+pub struct Strength {
+    pub y: u64 = 0
+    pub uv: u64 = 0
+}
+
+@overflow(wrap)
+@inline(always)
+fn dist(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(a, b) - std.simd.i16x8.min(a, b) }
+
+@inline(always)
+fn most(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(a, b) }
+
+@inline(always)
+fn pick(m: simd<bool, 8>, a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.select(m, a, b) }
+
+@overflow(wrap)
+@inline(always)
+fn s8(v: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(std.simd.i16x8.min(v, std.simd.i16x8.splat(127)), std.simd.i16x8.splat(-128)) }
+
+// Filters eight positions along an edge. `v` holds the pixels across it, with the edge between 6 and 7.
+// `taps` is 4, 6, 8 or 14; false means nothing changed.
+@overflow(wrap)
+@inline(always)
+fn edge(mut v: [simd<i16, 8>; 14], taps: u64, level: u64) -> bool {
+    let limit = std.simd.i16x8.splat(std.num.max(level, 1).to_i16())
+    let outer = std.simd.i16x8.splat((2 * (level + 2) + std.num.max(level, 1)).to_i16())
+    let thresh = std.simd.i16x8.splat((level >> 4).to_i16())
+    let one = std.simd.i16x8.splat(1)
+    let p1 = v[5]
+    let p0 = v[6]
+    let q0 = v[7]
+    let q1 = v[8]
+    let step = most(dist(p1, p0), dist(q1, q0))
+    let inner = step
+    if taps >= 6 { inner = most(inner, most(dist(v[4], p1), dist(v[9], q1))) }
+    if taps >= 8 { inner = most(inner, most(dist(v[3], v[4]), dist(v[10], v[9]))) }
+    let d0 = dist(p0, q0)
+    let across = d0 + d0 + (dist(p1, q1) >> one)
+    // Zero where the edge is smooth enough to filter.
+    let rough = most(inner - limit, across - outer)
+    let on = rough <= std.simd.i16x8.splat(0)
+    if !std.simd.boolx8.any(on) { return false }
+    let hev = step > thresh
+    let zero = std.simd.i16x8.splat(0)
+    let mid = std.simd.i16x8.splat(128)
+    let ps1 = p1 - mid
+    let ps0 = p0 - mid
+    let qs0 = q0 - mid
+    let qs1 = q1 - mid
+    let d = qs0 - ps0
+    let f = s8(pick(hev, s8(ps1 - qs1), zero) + d + d + d)
+    let three = std.simd.i16x8.splat(3)
+    let f1 = s8(f + std.simd.i16x8.splat(4)) >> three
+    let f2 = s8(f + three) >> three
+    let g = pick(hev, zero, (f1 + one) >> one)
+    let n1 = s8(ps1 + g) + mid
+    let n0 = s8(ps0 + f2) + mid
+    let m0 = s8(qs0 - f1) + mid
+    let m1 = s8(qs1 - g) + mid
+    let a: [simd<i16, 8>; 14] = v
+    v[5] = pick(on, n1, p1)
+    v[6] = pick(on, n0, p0)
+    v[7] = pick(on, m0, q0)
+    v[8] = pick(on, m1, q1)
+    if taps < 6 { return true }
+    let spread = most(step, most(dist(a[4], p0), dist(a[9], q0)))
+    if taps >= 8 { spread = most(spread, most(dist(a[3], p0), dist(a[10], q0))) }
+    let flat = most(rough, spread - one) <= zero
+    if !std.simd.boolx8.any(flat) { return true }
+    let four = std.simd.i16x8.splat(4)
+    if taps == 6 {
+        let p2 = a[4]
+        let q2 = a[9]
+        v[5] = pick(flat, (p2 + p2 + p2 + p1 + p1 + p0 + p0 + q0 + four) >> three, v[5])
+        v[6] = pick(flat, (p2 + p1 + p1 + p0 + p0 + q0 + q0 + q1 + four) >> three, v[6])
+        v[7] = pick(flat, (p1 + p0 + p0 + q0 + q0 + q1 + q1 + q2 + four) >> three, v[7])
+        v[8] = pick(flat, (p0 + q0 + q0 + q1 + q1 + q2 + q2 + q2 + four) >> three, v[8])
+        return true
+    }
+    let p3 = a[3]
+    let p2 = a[4]
+    let q2 = a[9]
+    let q3 = a[10]
+    let all = p2 + p1 + p0 + q0 + four
+    let qll = p0 + q0 + q1 + q2 + four
+    v[4] = pick(flat, (all + p3 + p3 + p3 + p2) >> three, v[4])
+    v[5] = pick(flat, (all + p3 + p3 + p1 + q1) >> three, v[5])
+    v[6] = pick(flat, (all + p3 + p0 + q1 + q2) >> three, v[6])
+    v[7] = pick(flat, (qll + q3 + q0 + p1 + p2) >> three, v[7])
+    v[8] = pick(flat, (qll + q3 + q3 + q1 + p1) >> three, v[8])
+    v[9] = pick(flat, (qll + q3 + q3 + q3 + q2) >> three, v[9])
+    if taps < 14 { return true }
+    let p6 = a[0]
+    let p5 = a[1]
+    let p4 = a[2]
+    let q4 = a[11]
+    let q5 = a[12]
+    let q6 = a[13]
+    let far = most(most(most(dist(p6, p0), dist(p5, p0)), dist(p4, p0)), most(most(dist(q6, q0), dist(q5, q0)), dist(q4, q0)))
+    let wide = most(most(rough, spread - one), far - one) <= zero
+    if !std.simd.boolx8.any(wide) { return true }
+    let eight = std.simd.i16x8.splat(8)
+    // Each output is the sum of 13 pixels around it, with the middle three counted twice.
+    let sum = p6 + p6 + p6 + p6 + p6 + p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + eight
+    // Position -6 (p5): pixels -12..0, clamped to p6.
+    v[1] = pick(wide, (sum + p6 + p5 + p4) >> four, v[1])
+    sum = sum - p6 + q1
+    v[2] = pick(wide, (sum + p5 + p4 + p3) >> four, v[2])
+    sum = sum - p6 + q2
+    v[3] = pick(wide, (sum + p4 + p3 + p2) >> four, v[3])
+    sum = sum - p6 + q3
+    v[4] = pick(wide, (sum + p3 + p2 + p1) >> four, v[4])
+    sum = sum - p6 + q4
+    v[5] = pick(wide, (sum + p2 + p1 + p0) >> four, v[5])
+    sum = sum - p6 + q5
+    v[6] = pick(wide, (sum + p1 + p0 + q0) >> four, v[6])
+    sum = sum - p6 + q6
+    v[7] = pick(wide, (sum + p0 + q0 + q1) >> four, v[7])
+    sum = sum - p5 + q6
+    v[8] = pick(wide, (sum + q0 + q1 + q2) >> four, v[8])
+    sum = sum - p4 + q6
+    v[9] = pick(wide, (sum + q1 + q2 + q3) >> four, v[9])
+    sum = sum - p3 + q6
+    v[10] = pick(wide, (sum + q2 + q3 + q4) >> four, v[10])
+    sum = sum - p2 + q6
+    v[11] = pick(wide, (sum + q3 + q4 + q5) >> four, v[11])
+    sum = sum - p1 + q6
+    v[12] = pick(wide, (sum + q4 + q5 + q6) >> four, v[12])
+    true
+}
+
+@overflow(wrap)
+@inline(always)
+fn load8(b: [u8], at: u64) -> simd<i16, 8> {
+    let d = std.simd.u8x16.load_slice(b, at)
+    std.simd.i16x8.from_array([
+        d.lane(0).to_i16(), d.lane(1).to_i16(), d.lane(2).to_i16(), d.lane(3).to_i16()
+        d.lane(4).to_i16(), d.lane(5).to_i16(), d.lane(6).to_i16(), d.lane(7).to_i16()
+    ])
+}
+
+// Stores `n` (8 or 4) of the values, keeping the bytes after them.
+@overflow(wrap)
+@inline(always)
+fn store8(v: simd<i16, 8>, mut b: [u8], at: u64, n: u64) {
+    let d = std.simd.u8x16.load_slice(b, at)
+    let k = n == 8
+    std.simd.u8x16.from_array([
+        v.lane(0).to_u8(), v.lane(1).to_u8(), v.lane(2).to_u8(), v.lane(3).to_u8()
+        if k { v.lane(4).to_u8() } else { d.lane(4) }, if k { v.lane(5).to_u8() } else { d.lane(5) }
+        if k { v.lane(6).to_u8() } else { d.lane(6) }, if k { v.lane(7).to_u8() } else { d.lane(7) }
+        d.lane(8), d.lane(9), d.lane(10), d.lane(11), d.lane(12), d.lane(13), d.lane(14), d.lane(15)
+    ]).store_slice(mut b, at)
+}
+
+// Pixels used on each side of an edge.
+@inline(always)
+fn side(taps: u64) -> u64 { if taps == 14 { 7 } else if taps == 8 { 4 } else if taps == 6 { 3 } else { 2 } }
+
+// Filters `n` pixels along the horizontal edge above `at`.
+@overflow(wrap)
+@inline(always)
+fn across_n(mut b: [u8], at: u64, stride: u64, n: u64, taps: u64, level: u64) {
+    let v = [std.simd.i16x8.splat(0); 14]
+    let s: u64 = side(taps)
+    for i in 7 - s..7 + s { v[i] = load8(b, at + i * stride - 7 * stride) }
+    if !edge(mut v, taps, level) { return }
+    let w: u64 = if taps == 14 { 6 } else if taps == 8 { 3 } else { 2 }
+    for i in 7 - w..7 + w { store8(v[i], mut b, at + i * stride - 7 * stride, n) }
+}
+
+@inline(never)
+fn across14(mut b: [u8], at: u64, stride: u64, level: u64) { across_n(mut b, at, stride, 8, 14, level) }
+@inline(never)
+fn across8(mut b: [u8], at: u64, stride: u64, level: u64) { across_n(mut b, at, stride, 8, 8, level) }
+@inline(never)
+fn across6(mut b: [u8], at: u64, stride: u64, level: u64) { across_n(mut b, at, stride, 4, 6, level) }
+@inline(never)
+fn across4(mut b: [u8], at: u64, stride: u64, level: u64) { across_n(mut b, at, stride, 4, 4, level) }
+
+@inline(always)
+fn zip8(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.from_array([
+        a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(2), b.lane(2), a.lane(3), b.lane(3)
+        a.lane(4), b.lane(4), a.lane(5), b.lane(5), a.lane(6), b.lane(6), a.lane(7), b.lane(7)
+    ])
+}
+
+@overflow(wrap)
+@inline(always)
+fn zip16(a: simd<u8, 16>, b: simd<u8, 16>, o: u64) -> simd<u8, 16> {
+    std.simd.u8x16.from_array([
+        a.lane(o), a.lane(o + 1), b.lane(o), b.lane(o + 1), a.lane(o + 2), a.lane(o + 3), b.lane(o + 2), b.lane(o + 3)
+        a.lane(o + 4), a.lane(o + 5), b.lane(o + 4), b.lane(o + 5), a.lane(o + 6), a.lane(o + 7), b.lane(o + 6), b.lane(o + 7)
+    ])
+}
+
+@overflow(wrap)
+@inline(always)
+fn zip32(a: simd<u8, 16>, b: simd<u8, 16>, o: u64) -> simd<u8, 16> {
+    std.simd.u8x16.from_array([
+        a.lane(o), a.lane(o + 1), a.lane(o + 2), a.lane(o + 3), b.lane(o), b.lane(o + 1), b.lane(o + 2), b.lane(o + 3)
+        a.lane(o + 4), a.lane(o + 5), a.lane(o + 6), a.lane(o + 7), b.lane(o + 4), b.lane(o + 5), b.lane(o + 6), b.lane(o + 7)
+    ])
+}
+
+// Transposes eight rows of eight bytes; each result holds two columns.
+@inline(always)
+fn flip(r: [simd<u8, 16>; 8]) -> [simd<u8, 16>; 4] {
+    let a0 = zip8(r[0], r[1])
+    let a1 = zip8(r[2], r[3])
+    let a2 = zip8(r[4], r[5])
+    let a3 = zip8(r[6], r[7])
+    let b0 = zip16(a0, a1, 0)
+    let b1 = zip16(a0, a1, 8)
+    let b2 = zip16(a2, a3, 0)
+    let b3 = zip16(a2, a3, 8)
+    [zip32(b0, b2, 0), zip32(b0, b2, 8), zip32(b1, b3, 0), zip32(b1, b3, 8)]
+}
+
+@overflow(wrap)
+@inline(always)
+fn half(d: simd<u8, 16>, o: u64) -> simd<i16, 8> {
+    std.simd.i16x8.from_array([
+        d.lane(o).to_i16(), d.lane(o + 1).to_i16(), d.lane(o + 2).to_i16(), d.lane(o + 3).to_i16()
+        d.lane(o + 4).to_i16(), d.lane(o + 5).to_i16(), d.lane(o + 6).to_i16(), d.lane(o + 7).to_i16()
+    ])
+}
+
+// Eight columns of `n` rows at `at`, as vectors in `v[first..]`.
+@overflow(wrap)
+@inline(always)
+fn load_cols(b: [u8], at: u64, stride: u64, n: u64, mut v: [simd<i16, 8>; 16], first: u64) {
+    let r = [std.simd.u8x16.splat(0); 8]
+    for i in 0..n { r[i] = std.simd.u8x16.load_slice(b, at + i * stride) }
+    let c = flip(r)
+    for i in 0..4 {
+        v[first + 2 * i] = half(c[i], 0)
+        v[first + 2 * i + 1] = half(c[i], 8)
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn store_cols(mut b: [u8], at: u64, stride: u64, n: u64, v: [simd<i16, 8>; 16], first: u64) {
+    let r = [std.simd.u8x16.splat(0); 8]
+    for i in 0..8 {
+        let x = v[first + i]
+        r[i] = std.simd.u8x16.from_array([
+            x.lane(0).to_u8(), x.lane(1).to_u8(), x.lane(2).to_u8(), x.lane(3).to_u8()
+            x.lane(4).to_u8(), x.lane(5).to_u8(), x.lane(6).to_u8(), x.lane(7).to_u8()
+            0, 0, 0, 0, 0, 0, 0, 0
+        ])
+    }
+    let c = flip(r)
+    for i in 0..n {
+        let o: u64 = if i & 1 == 1 { 8 } else { 0 }
+        let d = std.simd.u8x16.load_slice(b, at + i * stride)
+        let e = c[i >> 1]
+        std.simd.u8x16.from_array([
+            e.lane(o), e.lane(o + 1), e.lane(o + 2), e.lane(o + 3), e.lane(o + 4), e.lane(o + 5), e.lane(o + 6), e.lane(o + 7)
+            d.lane(8), d.lane(9), d.lane(10), d.lane(11), d.lane(12), d.lane(13), d.lane(14), d.lane(15)
+        ]).store_slice(mut b, at + i * stride)
+    }
+}
+
+// Filters `n` rows along the vertical edge left of `at`.
+@overflow(wrap)
+@inline(always)
+fn down_n(mut b: [u8], at: u64, stride: u64, n: u64, taps: u64, level: u64) {
+    let w = [std.simd.i16x8.splat(0); 16]
+    if taps == 14 {
+        load_cols(b, at - 8, stride, n, mut w, 0)
+        load_cols(b, at, stride, n, mut w, 8)
+    } else {
+        load_cols(b, at - 4, stride, n, mut w, 4)
+    }
+    let v = [std.simd.i16x8.splat(0); 14]
+    for i in 0..14 { v[i] = w[i + 1] }
+    if !edge(mut v, taps, level) { return }
+    for i in 0..14 { w[i + 1] = v[i] }
+    if taps == 14 {
+        store_cols(mut b, at - 8, stride, n, w, 0)
+        store_cols(mut b, at, stride, n, w, 8)
+    } else {
+        store_cols(mut b, at - 4, stride, n, w, 4)
+    }
+}
+
+@inline(never)
+fn down14(mut b: [u8], at: u64, stride: u64, level: u64) { down_n(mut b, at, stride, 8, 14, level) }
+@inline(never)
+fn down8(mut b: [u8], at: u64, stride: u64, level: u64) { down_n(mut b, at, stride, 8, 8, level) }
+@inline(never)
+fn down6(mut b: [u8], at: u64, stride: u64, level: u64) { down_n(mut b, at, stride, 4, 6, level) }
+@inline(never)
+fn down4(mut b: [u8], at: u64, stride: u64, level: u64) { down_n(mut b, at, stride, 4, 4, level) }
+
+/// Filters the edge above one 8x8 area; `a` and `b` are the block sizes (log2) on either side.
+@overflow(wrap)
+@inline
+pub fn above(mut y: [u8], ya: u64, mut uv: [u8], ua: u64, stride: u64, a: u8, b: u8, s: Strength) {
+    let small: bool = a == 3 || b == 3
+    if small { across8(mut y, ya, stride, s.y) } else { across14(mut y, ya, stride, s.y) }
+    if s.uv == 0 { return }
+    for p in 0..2 {
+        if small { across4(mut uv, ua + p * stride / 2, stride, s.uv) } else { across6(mut uv, ua + p * stride / 2, stride, s.uv) }
+    }
+}
+
+/// Filters a tile's vertical edges, then its horizontal edges other than the topmost. The tile is `cols`
+/// by `rows` 8x8 areas.
+@overflow(wrap)
+pub fn tile(mut y: [u8], mut uv: [u8], stride: u64, mi: [av1.mvs.Mi], mi_stride: u64, cols: u64, rows: u64, s: Strength) {
+    for r in 0..rows {
+        let row = mi[r * mi_stride..r * mi_stride + cols]
+        for c in 1..cols {
+            let size: u8 = row[c].size
+            if c & ((1u64 << (size - 3).to_u64()) - 1) != 0 { continue }
+            let small: bool = size == 3 || row[c - 1].size == 3
+            let at: u64 = r * 8 * stride + c * 8
+            if small { down8(mut y, at, stride, s.y) } else { down14(mut y, at, stride, s.y) }
+            if s.uv == 0 { continue }
+            for p in 0..2 {
+                let o: u64 = r * 4 * stride + c * 4 + p * stride / 2
+                if small { down4(mut uv, o, stride, s.uv) } else { down6(mut uv, o, stride, s.uv) }
+            }
+        }
+    }
+    for r in 1..rows {
+        for c in 0..cols {
+            let m: u8 = mi[r * mi_stride + c].size
+            if r & ((1u64 << (m - 3).to_u64()) - 1) != 0 { continue }
+            above(mut y, r * 8 * stride + c * 8, mut uv, r * 4 * stride + c * 4, stride, mi[(r - 1) * mi_stride + c].size, m, s)
+        }
+    }
+}

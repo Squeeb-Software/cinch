@@ -1,0 +1,204 @@
+// Headers: the sequence, frame and tile information around the coded blocks.
+namespace av1.bits
+
+/// Writes header fields, high bit first.
+pub struct Writer {
+    pub buf: Vec<u8> = []
+    used: u32 = 0
+}
+
+/// Appends the low `n` bits of `v`.
+@overflow(wrap)
+pub fn Writer.put(mut w: Writer, v: u64, n: u32) {
+    let k: u32 = n
+    while k > 0 {
+        k -= 1
+        if w.used == 0 { w.buf.push(0) }
+        let last: u64 = w.buf.len() - 1
+        w.buf[last] = w.buf[last] | (((v >> k.to_u64()) & 1).to_u8() << (7 - w.used).to_u8())
+        w.used = (w.used + 1) & 7
+    }
+}
+
+/// Appends a flag.
+pub fn Writer.flag(mut w: Writer, on: bool) { w.put(if on { 1 } else { 0 }, 1) }
+
+/// Moves on to the next whole byte.
+pub fn Writer.align(mut w: Writer) { w.used = 0 }
+
+/// Everything the headers need to know about the video.
+@derive(Copy)
+pub struct Video {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub rate: u64 = 30
+    pub scale: u64 = 1
+    pub full_range: bool = false
+}
+
+/// Everything the headers need to know about one frame.
+pub struct Frame {
+    pub key: bool = false
+    pub qidx: u64 = 100
+    /// Which of the eight reference slots this frame replaces, one bit each.
+    pub refresh: u64 = 0
+    /// Slots used as LAST and GOLDEN.
+    pub last: u64 = 0
+    pub golden: u64 = 0
+    /// log2 of the number of tile rows, as the uniform layout counts them.
+    pub tile_log2: u64 = 0
+    pub keep_tile: u64 = 0
+    pub lf_y: u64 = 0
+    pub lf_uv: u64 = 0
+    pub reduced_tx: bool = true
+}
+
+// Smallest level that allows the picture size and rate.
+fn level(v: Video) -> u64 {
+    let size: u64 = v.width * v.height
+    let speed: u64 = size * v.rate / std.num.max(v.scale, 1)
+    // (level index, picture samples, samples a second, longest side)
+    let rows: [(u64, u64, u64, u64); 12] = [
+        (0, 147456, 4423680, 2048), (1, 278784, 8363520, 2816), (4, 665856, 19975680, 4352)
+        (5, 1065024, 31950720, 5504), (8, 2359296, 70778880, 6144), (9, 2359296, 141557760, 6144)
+        (12, 8912896, 267386880, 8192), (13, 8912896, 534773760, 8192), (14, 8912896, 1069547520, 8192)
+        (16, 35651584, 1069547520, 16384), (17, 35651584, 2139095040, 16384), (18, 35651584, 4278190080, 16384)
+    ]
+    for r in rows {
+        if size <= r.1 && speed <= r.2 && v.width <= r.3 && v.height <= r.3 { return r.0 }
+    }
+    31
+}
+
+fn bits_for(n: u64) -> u32 { std.num.max(64 - std.u64.leading_zeros(n).to_u32(), 1) }
+
+/// Appends one OBU of type `kind`.
+pub fn push_obu(mut out: Vec<u8>, kind: u8, body: [u8]) {
+    out.push((kind << 3) | 2)
+    push_leb(mut out, body.len())
+    out.push_bytes(body)
+}
+
+/// Appends a number in LEB128.
+pub fn push_leb(mut out: Vec<u8>, n: u64) {
+    let v: u64 = n
+    while v >= 128 {
+        out.push((v & 127).to_u8() | 128)
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+/// The sequence header OBU's body.
+pub fn sequence(v: Video) -> Vec<u8> {
+    let w = Writer {}
+    w.put(0, 3) // profile 0: 8-bit 4:2:0
+    w.put(0, 2) // not a still picture
+    w.put(0, 2) // no timing information, no display delay
+    w.put(0, 5) // one operating point
+    w.put(0, 12)
+    let lvl: u64 = level(v)
+    w.put(lvl, 5)
+    if lvl > 7 { w.put(0, 1) }
+    let wb: u32 = bits_for(v.width - 1)
+    let hb: u32 = bits_for(v.height - 1)
+    w.put(wb.to_u64() - 1, 4)
+    w.put(hb.to_u64() - 1, 4)
+    w.put(v.width - 1, wb)
+    w.put(v.height - 1, hb)
+    w.put(0, 1) // frame numbers
+    w.put(0, 1) // 128x128 superblocks
+    w.put(0, 1) // filter intra
+    w.put(0, 1) // intra edge filter
+    w.put(0, 1) // inter-intra
+    w.put(0, 1) // masked compound
+    w.put(0, 1) // warped motion
+    w.put(0, 1) // dual filter
+    w.put(0, 1) // order hints
+    w.put(0, 1) // screen content tools: not chosen per frame,
+    w.put(0, 1) // and off
+    w.put(0, 1) // super-resolution
+    w.put(0, 1) // CDEF
+    w.put(0, 1) // loop restoration
+    w.put(0, 1) // high bit depth
+    w.put(0, 1) // monochrome
+    w.put(0, 1) // colour description
+    w.flag(v.full_range)
+    w.put(0, 2) // chroma sample position
+    w.put(0, 1) // separate chroma quantisers
+    w.put(0, 1) // film grain
+    w.put(1, 1) // trailing bit
+    w.buf
+}
+
+/// Superblock rows per tile for a uniform split into at most `1 << log2` tiles.
+pub fn tile_height(sb_rows: u64, log2: u64) -> u64 { (sb_rows + (1u64 << log2) - 1) >> log2 }
+
+/// The smallest `k` with `(blk << k) >= target`.
+pub fn tile_log2(blk: u64, target: u64) -> u64 {
+    let k: u64 = 0
+    while (blk << k) < target { k += 1 }
+    k
+}
+
+/// The frame OBU's header, padded to a whole byte.
+pub fn frame(v: Video, f: Frame) -> Writer {
+    let w = Writer {}
+    w.put(0, 1) // not showing an existing frame
+    w.put(if f.key { 0 } else { 1 }, 2)
+    w.put(1, 1) // shown
+    if !f.key { w.put(0, 1) } // error resilience
+    w.put(0, 1) // CDFs adapt
+    w.put(0, 1) // frame size is the sequence's
+    if !f.key {
+        w.put(0, 3) // contexts continue from LAST
+        w.put(f.refresh, 8)
+        for i in 0..7 { w.put(if i < 3 { f.last } else { f.golden }, 3) }
+    }
+    w.put(0, 1) // render size is the frame size
+    if !f.key {
+        w.put(0, 1) // quarter-pixel motion
+        w.put(0, 1) // one filter for the frame:
+        w.put(0, 2) // the regular eight-tap
+        w.put(0, 1) // simple motion only
+    }
+    w.put(0, 1) // the frame's final CDFs are kept
+    tiles(mut w, v, f)
+    w.put(f.qidx, 8)
+    w.put(0, 1) // DC offsets for luma,
+    w.put(0, 1) // chroma DC
+    w.put(0, 1) // and chroma AC
+    w.put(0, 1) // no quantiser matrices
+    w.put(0, 1) // no segmentation
+    w.put(0, 1) // no quantiser changes within the frame
+    w.put(f.lf_y, 6)
+    w.put(f.lf_y, 6)
+    if f.lf_y > 0 {
+        w.put(f.lf_uv, 6)
+        w.put(f.lf_uv, 6)
+    }
+    w.put(0, 3) // sharpness
+    w.put(0, 1) // no loop filter deltas
+    w.put(0, 1) // the largest transform for each block
+    if !f.key { w.put(0, 1) } // single references
+    w.flag(f.reduced_tx)
+    if !f.key { w.put(0, 7) } // no global motion
+    w.align()
+    w
+}
+
+fn tiles(mut w: Writer, v: Video, f: Frame) {
+    let cols: u64 = (v.width + 63) / 64
+    let rows: u64 = (v.height + 63) / 64
+    w.put(1, 1) // uniform
+    // One column of tiles; widths over 4096 are refused before this.
+    if cols > 1 { w.put(0, 1) }
+    let least: u64 = tile_log2(2304, rows * cols)
+    let most: u64 = tile_log2(1, std.num.min(rows, 64))
+    for _ in least..f.tile_log2 { w.put(1, 1) }
+    if f.tile_log2 < most { w.put(0, 1) }
+    if f.tile_log2 > 0 {
+        w.put(f.keep_tile, f.tile_log2.to_u32()) // whose CDFs are kept
+        w.put(3, 2) // four-byte tile sizes
+    }
+}

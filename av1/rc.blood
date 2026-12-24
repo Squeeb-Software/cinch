@@ -1,0 +1,126 @@
+// The AV1 range coder and its adaptive symbols.
+namespace av1.rc
+
+/// Range coder state. `low` keeps up to 40 finished bits before they go to `buf`.
+pub struct Coder {
+    pub buf: Vec<u8> = []
+    low: u64 = 0
+    rng: u32 = 32768
+    cnt: i32 = -9
+}
+
+/// Starts a new tile, keeping the buffer.
+pub fn Coder.reset(mut c: Coder) {
+    c.buf.clear()
+    c.low = 0
+    c.rng = 32768
+    c.cnt = -9
+}
+
+// Adds a carry to the bytes already written.
+@cold
+fn carry(mut buf: Vec<u8>) {
+    let i: u64 = buf.len()
+    while i > 0 {
+        i -= 1
+        if buf[i] != 255 {
+            buf[i] += 1
+            return
+        }
+        buf[i] = 0
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn settle(mut c: Coder, low: u64, rng: u32) {
+    let d: u32 = std.u32.leading_zeros(rng) - 16
+    c.rng = rng << d
+    c.low = low << d.to_u64()
+    c.cnt += d.to_i32()
+    if c.cnt >= 16 {
+        flush(mut c)
+    }
+}
+
+// Moves every finished byte out of `low`.
+@overflow(wrap)
+@inline(never)
+fn flush(mut c: Coder) {
+    let n: u64 = (c.cnt.to_u64() >> 3) + 1
+    let shift: u64 = c.cnt.to_u64() + 24 - 8 * n
+    let out: u64 = c.low >> shift
+    if (out >> (8 * n)) & 1 == 1 {
+        carry(mut c.buf)
+    }
+    let k: u64 = n
+    while k > 0 {
+        k -= 1
+        c.buf.push((out >> (8 * k)).to_u8())
+    }
+    c.low = c.low & ((1u64 << shift) - 1)
+    c.cnt -= (8 * n).to_i32()
+}
+
+/// Writes symbol `s` of `n` with the CDF at `cdf[at..]`, then adapts the CDF.
+@overflow(wrap)
+@inline(always)
+pub fn Coder.sym(mut c: Coder, mut cdf: [u16], at: u64, s: u64, n: u64) {
+    let r: u32 = c.rng >> 8
+    let v: u32 = ((r * (cdf[at + s].to_u32() >> 6)) >> 1) + 4 * (n - 1 - s).to_u32()
+    if s == 0 {
+        settle(mut c, c.low, c.rng - v)
+    } else {
+        let u: u32 = ((r * (cdf[at + s - 1].to_u32() >> 6)) >> 1) + 4 * (n - s).to_u32()
+        settle(mut c, c.low + (c.rng - u).to_u64(), u - v)
+    }
+    let count: u16 = cdf[at + n]
+    let rate: u16 = (if n > 3 { 5u16 } else { 4u16 }) + (count >> 4)
+    // The counter stops at 32, so `count >> 4` is 0, 1 or 2.
+    for i in 0..n - 1 {
+        let p: u16 = cdf[at + i]
+        cdf[at + i] = if i < s { p + ((32768 - p) >> rate) } else { p - (p >> rate) }
+    }
+    cdf[at + n] = if count < 32 { count + 1 } else { count }
+}
+
+/// Writes one bit with a fixed probability: `icdf` is 32768 times the chance of a one.
+@overflow(wrap)
+@inline(always)
+pub fn Coder.bool(mut c: Coder, bit: bool, icdf: u32) {
+    let v: u32 = (((c.rng >> 8) * (icdf >> 6)) >> 1) + 4
+    if bit {
+        settle(mut c, c.low + (c.rng - v).to_u64(), v)
+    } else {
+        settle(mut c, c.low, c.rng - v)
+    }
+}
+
+/// Writes the low `n` bits of `v`, high bit first, without modelling.
+@overflow(wrap)
+pub fn Coder.bits(mut c: Coder, v: u32, n: u32) {
+    let k: u32 = n
+    while k > 0 {
+        k -= 1
+        c.bool((v >> k) & 1 == 1, 16384)
+    }
+}
+
+/// Ends the tile; `buf` then holds its bytes.
+@overflow(wrap)
+pub fn Coder.finish(mut c: Coder) {
+    if c.cnt >= 0 {
+        flush(mut c)
+    }
+    let e: u64 = ((c.low + 0x3FFF) & (std.u64.MAX - 0x3FFF)) | 0x4000
+    let left: i32 = 10 + c.cnt
+    let k: i32 = c.cnt + 16
+    if (e >> (k + 8).to_u64()) & 1 == 1 {
+        carry(mut c.buf)
+    }
+    while left > 0 {
+        c.buf.push((if k >= 0 { e >> k.to_u64() } else { e << (0 - k).to_u64() }).to_u8())
+        k -= 8
+        left -= 8
+    }
+}

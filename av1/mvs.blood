@@ -1,0 +1,204 @@
+// The motion vector predictor list, and what each block leaves behind for its neighbours.
+namespace av1.mvs
+
+/// What later blocks need to know about an 8x8 area.
+@derive(Copy)
+pub struct Mi {
+    /// log2 of the block's size.
+    pub size: u8 = 0
+    pub mode: u8 = 0
+    pub uv: u8 = 0
+    /// 0 for intra, 1 for LAST, 4 for GOLDEN.
+    pub ref: u8 = 0
+    pub fresh: bool = false
+    pub skip: bool = false
+    pub mv: av1.picture.Mv = av1.picture.Mv {}
+}
+
+/// Up to eight predictors, best first, and the contexts found along the way.
+pub struct Stack {
+    pub mv: [av1.picture.Mv; 9] = [av1.picture.Mv {}; 9]
+    pub weight: [u64; 9] = [0; 9]
+    pub count: u64 = 0
+    pub new_ctx: u64 = 0
+    pub ref_ctx: u64 = 0
+    fresh: bool = false
+}
+
+/// The tile's grid of 8x8 areas.
+@derive(Copy)
+pub struct Grid {
+    pub stride: u64
+    /// Columns and rows of 4x4 units inside the frame, and rows of them above this tile.
+    pub cols: u64
+    pub rows: u64
+    pub above: u64
+}
+
+@overflow(wrap)
+fn add(mut s: Stack, m: Mi, ref: u8, weight: u64) -> bool {
+    if m.ref != ref { return false }
+    if m.fresh { s.fresh = true }
+    for i in 0..s.count {
+        if s.mv[i] == m.mv {
+            s.weight[i] += weight
+            return true
+        }
+    }
+    if s.count < 8 {
+        s.mv[s.count] = m.mv
+        s.weight[s.count] = weight
+        s.count += 1
+    }
+    true
+}
+
+// Looks along one row or column of neighbours. `step` moves to the next 8x8 area along it; lengths are in
+// 4x4 units. Returns how far away the neighbours reach, in 8x8 units.
+@overflow(wrap)
+fn scan(mut s: Stack, mut hit: bool, mi: [Mi], at: u64, step: u64, b4: u64, len4: u64, reach: u64, least: u64, ref: u8) -> u64 {
+    let size: u64 = (1u64 << mi[at].size) >> 2
+    if b4 <= size {
+        let weight: u64 = std.num.max(2, std.num.min(2 * reach, size))
+        if add(mut s, mi[at], ref, std.num.max(least, b4) * weight) { hit = true }
+        return weight >> 1
+    }
+    let x: u64 = 0
+    while x < len4 {
+        let m: Mi = mi[at + (x >> 1) * step]
+        let len: u64 = std.num.max(least, (1u64 << m.size) >> 2)
+        if add(mut s, m, ref, len * 2) { hit = true }
+        x += len
+    }
+    1
+}
+
+// Whether the area up and to the right was coded before this block.
+@overflow(wrap)
+fn has_top_right(x4: u64, y4: u64, n4: u64) -> bool {
+    let col: u64 = x4 & 15
+    let row: u64 = y4 & 15
+    let b: u64 = n4
+    if row & b != 0 && col & b != 0 { return false }
+    while b < 16 {
+        if col & b == 0 { break }
+        if col & (2 * b) != 0 && row & (2 * b) != 0 { return false }
+        b = b << 1
+    }
+    true
+}
+
+fn sort(mut s: Stack, from: u64, to: u64) {
+    let end: u64 = to
+    while end > from {
+        let last: u64 = from
+        for i in from + 1..end {
+            if s.weight[i - 1] < s.weight[i] {
+                let w: u64 = s.weight[i]
+                s.weight[i] = s.weight[i - 1]
+                s.weight[i - 1] = w
+                let m: av1.picture.Mv = s.mv[i]
+                s.mv[i] = s.mv[i - 1]
+                s.mv[i - 1] = m
+                last = i
+            }
+        }
+        end = last
+    }
+}
+
+/// Builds the list for the block of `n4` 4x4 units at (`x4`, `y4`), counted from the tile's top.
+@overflow(wrap)
+pub fn Stack.build(mut s: Stack, mi: [Mi], g: Grid, x4: u64, y4: u64, n4: u64, ref: u8) {
+    s.count = 0
+    s.fresh = false
+    let at: u64 = (y4 >> 1) * g.stride + (x4 >> 1)
+    let w4: u64 = std.num.min(n4, g.cols - x4)
+    let h4: u64 = std.num.min(n4, g.rows - g.above - y4)
+    let top: bool = y4 > 0
+    let left: bool = x4 > 0
+    let row_hit: bool = false
+    let col_hit: bool = false
+    let rows: u64 = 0
+    let cols: u64 = 0
+    let max_rows: u64 = if top { std.num.min((y4 + 1) >> 1, 3) } else { 0 }
+    let max_cols: u64 = if left { std.num.min((x4 + 1) >> 1, 3) } else { 0 }
+    let near: u64 = if n4 >= 16 { 4 } else { 1 }
+    let far: u64 = if n4 >= 16 { 4 } else { 2 }
+    if top { rows = scan(mut s, mut row_hit, mi, at - g.stride, 1, n4, w4, max_rows, near, ref) }
+    if left { cols = scan(mut s, mut col_hit, mi, at - 1, g.stride, n4, h4, max_cols, near, ref) }
+    if top && x4 + n4 < g.cols && has_top_right(x4, y4, n4) {
+        if add(mut s, mi[at - g.stride + (n4 >> 1)], ref, 4) { row_hit = true }
+    }
+    let nearest: u64 = (if row_hit { 1 } else { 0 }) + (if col_hit { 1 } else { 0 })
+    let close: u64 = s.count
+    let fresh: u64 = if s.fresh { 1 } else { 0 }
+    for i in 0..close { s.weight[i] += 640 }
+    if top && left {
+        if add(mut s, mi[at - g.stride - 1], ref, 4) { row_hit = true }
+    }
+    for k in 2..4 {
+        if top && k > rows && k <= max_rows {
+            rows += scan(mut s, mut row_hit, mi, at - k * g.stride, 1, n4, w4, 1 + max_rows - k, far, ref)
+        }
+        if left && k > cols && k <= max_cols {
+            cols += scan(mut s, mut col_hit, mi, at - k, g.stride, n4, h4, 1 + max_cols - k, far, ref)
+        }
+    }
+    let hits: u64 = (if row_hit { 1 } else { 0 }) + (if col_hit { 1 } else { 0 })
+    if nearest == 0 {
+        s.ref_ctx = hits
+        s.new_ctx = if hits > 0 { 1 } else { 0 }
+    } else if nearest == 1 {
+        s.ref_ctx = std.num.min(hits * 3, 4)
+        s.new_ctx = 3 - fresh
+    } else {
+        s.ref_ctx = 5
+        s.new_ctx = 5 - fresh
+    }
+    sort(mut s, 0, close)
+    sort(mut s, close, s.count)
+    if s.count < 2 {
+        let span: u64 = std.num.min(w4, h4)
+        if top { extend(mut s, mi, at - g.stride, 1, span) }
+        if left { extend(mut s, mi, at - 1, g.stride, span) }
+    }
+    // Keep predictors near the frame.
+    let y: i32 = (y4 + g.above).to_i32()
+    let x: i32 = x4.to_i32()
+    let b: i32 = n4.to_i32()
+    for i in 0..s.count {
+        s.mv[i].r = std.num.clamp(s.mv[i].r, 0 - (y + b + 4) * 32, (g.rows.to_i32() - y + 4) * 32)
+        s.mv[i].c = std.num.clamp(s.mv[i].c, 0 - (x + b + 4) * 32, (g.cols.to_i32() - x + 4) * 32)
+    }
+    for i in s.count..2 { s.mv[i] = av1.picture.Mv {} }
+}
+
+// Falls back on neighbours that use other references.
+@overflow(wrap)
+fn extend(mut s: Stack, mi: [Mi], at: u64, step: u64, span: u64) {
+    let x: u64 = 0
+    while x < span && s.count < 2 {
+        let m: Mi = mi[at + (x >> 1) * step]
+        x += (1u64 << m.size) >> 2
+        if m.ref == 0 { continue }
+        let seen: bool = false
+        for i in 0..s.count { if s.mv[i] == m.mv { seen = true } }
+        if !seen {
+            s.mv[s.count] = m.mv
+            s.weight[s.count] = 2
+            s.count += 1
+        }
+    }
+}
+
+/// Context for whether entry `i` is the one used.
+pub fn Stack.drl_ctx(s: Stack, i: u64) -> u64 {
+    if s.weight[i] >= 640 {
+        if s.weight[i + 1] < 640 { 1 } else { 0 }
+    } else if s.weight[i + 1] < 640 {
+        2
+    } else {
+        0
+    }
+}

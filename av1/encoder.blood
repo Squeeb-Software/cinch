@@ -1,0 +1,208 @@
+// Turns pictures into temporal units: picks settings, runs the tiles and keeps the references.
+namespace av1.encoder
+
+/// What to encode and how.
+@derive(Copy)
+pub struct Config {
+    pub video: av1.bits.Video = av1.bits.Video {}
+    /// Quantiser index, 1 to 255.
+    pub q: u64 = 100
+    /// Frames from one key frame to the next.
+    pub gop: u64 = 240
+}
+
+// Settings found by measuring size against quality on test clips. Those in brackets scale with the
+// quantiser step.
+// Price of a bit, in squared steps.
+const LAMBDA: f32 = 0.12
+// Key frames get this much of the asked-for quantiser index, as every later frame builds on them.
+const KEY_Q: f32 = 0.72
+// Added before cutting a level to a whole number: less than half favours smaller levels.
+const KEY_ROUND: f32 = 0.36
+const INTER_ROUND: f32 = 0.23
+// Loop filter strength relative to libaom's estimate.
+const FILTER: f32 = 1.4
+// Mean difference in a pixel that whole-pixel motion may leave [steps].
+const FINE: f32 = 0.05
+// The same for taking a superblock whole without searching its parts [steps].
+const CALM: f32 = 0.04
+
+/// The encoder's state between frames.
+pub struct Encoder {
+    pub cfg: Config
+    tiles: Vec<av1.tile.Tile>
+    tile_log2: u64
+    // The last frame, the golden frame and the one being built.
+    refs: Vec<av1.picture.Picture>
+    last: u64 = 0
+    golden: u64 = 0
+    cdf: Vec<u16>
+    count: u64 = 0
+}
+
+/// Sets up an encoder with a tile row for each of about `threads` threads.
+pub fn Encoder.new(cfg: Config, threads: u64) -> Encoder {
+    let v: av1.bits.Video = cfg.video
+    let rows: u64 = (v.height + 63) / 64
+    let cols: u64 = (v.width + 63) / 64
+    let log2: u64 = av1.bits.tile_log2(2304, rows * cols)
+    let most: u64 = av1.bits.tile_log2(1, std.num.min(rows, 64))
+    while log2 < most && (1u64 << log2) < threads { log2 += 1 }
+    let h: u64 = av1.bits.tile_height(rows, log2)
+    let tiles: Vec<av1.tile.Tile> = []
+    let r: u64 = 0
+    while r < rows {
+        tiles.push(av1.tile.Tile.new(v.width, r * 64, std.num.min(h, rows - r) * 64))
+        r += h
+    }
+    let refs: Vec<av1.picture.Picture> = []
+    for _ in 0..3 { refs.push(av1.picture.Picture.new(v.width, v.height)) }
+    Encoder { cfg, tiles, tile_log2: log2, refs, cdf: Vec.filled(av1.tab.CTX_LEN, 0u16) }
+}
+
+// Loop filter strength for a quantiser step, by libaom's formula for each kind of frame.
+fn strength(key: bool, ac: u64) -> u64 {
+    let level: u64 = if key { std.num.max(ac * 17563 + 131072, 421574) - 421574 } else { ac * 6017 + 650707 + 131072 }
+    std.num.min((std.num.min(level >> 18, 63).to_f32() * FILTER).to_u64(), 63)
+}
+
+/// Encodes the next frame, returning its temporal unit.
+pub fn Encoder.frame(mut e: Encoder, src: av1.picture.Picture) -> Vec<u8> needs { std.tasks.Tasks } {
+    let v: av1.bits.Video = e.cfg.video
+    let key: bool = e.count % e.cfg.gop == 0
+    let q: u64 = if key { std.num.max((e.cfg.q.to_f32() * KEY_Q).to_u64(), 1) } else { e.cfg.q }
+    // The quantiser step, in pixels.
+    let step: f32 = av1.tab.AC_Q[q].to_f32() / 8.0
+    let quant = av1.dct.Quant { dc: av1.tab.DC_Q[q].to_i32(), ac: av1.tab.AC_Q[q].to_i32(), round: if key { KEY_ROUND } else { INTER_ROUND } }
+    let lambda: f32 = LAMBDA * step * step
+    let level: u64 = strength(key, av1.tab.AC_Q[q].to_u64())
+    let filter = av1.deblock.Strength { y: level, uv: level }
+    let job = av1.tile.Job {
+        key, qidx: q
+        w8: (v.width + 7) / 8 * 8
+        h8: (v.height + 7) / 8 * 8
+        luma: quant, chroma: quant
+        lambda
+        sad_lambda: std.f32.sqrt(lambda) * 0.85
+        fine: std.num.max(0.4, step * FINE), calm: step * CALM * 1024.0
+        last: e.last, golden: e.golden
+        filter
+    }
+    if key {
+        let class: u64 = if q <= 20 { 0 } else if q <= 60 { 1 } else if q <= 120 { 2 } else { 3 }
+        let len: u64 = av1.tab.CTX_LEN - av1.tab.COEF
+        for i in 0..av1.tab.COEF { e.cdf[i] = av1.tab.MODE_CDFS[i] }
+        for i in 0..len { e.cdf[av1.tab.COEF + i] = av1.tab.COEF_CDFS[class * len + i] }
+    }
+    let tiles: Vec<av1.tile.Tile> = std.mem.take(mut e.tiles)
+    std.tasks.par_for_chunks_mut(mut tiles, 1) { _, mut c =>
+        std.slice.copy_from(mut c[0].cdf, e.cdf)
+        c[0].encode(job, src, e.refs)
+    }
+    e.tiles = tiles
+    let out: Vec<u8> = []
+    av1.bits.push_obu(mut out, 2, [])
+    if key { av1.bits.push_obu(mut out, 1, av1.bits.sequence(v)) }
+    let keep: u64 = e.tiles.len() / 2
+    let head = av1.bits.frame(v, av1.bits.Frame { key, qidx: q, tile_log2: e.tile_log2, keep_tile: keep, reduced_tx: !key, lf_y: filter.y, lf_uv: filter.uv, refresh: 1, last: 0, golden: 1 })
+    if e.tiles.len() > 1 { head.put(0, 1) }
+    head.align()
+    let size: u64 = head.buf.len()
+    for i in 0..e.tiles.len() { size += e.tiles[i].coder.buf.len() + (if i + 1 < e.tiles.len() { 4 } else { 0 }) }
+    out.push((6u8 << 3) | 2)
+    av1.bits.push_leb(mut out, size)
+    out.push_bytes(head.buf)
+    for i in 0..e.tiles.len() {
+        if i + 1 < e.tiles.len() { out.push_u32_le((e.tiles[i].coder.buf.len() - 1).to_u32()) }
+        out.push_bytes(e.tiles[i].coder.buf)
+    }
+    e.collect(key, filter, job.w8 / 8)
+    for i in 0..av1.tab.CTX_LEN { e.cdf[i] = e.tiles[keep].cdf[i] }
+    av1.encoder.clear_counts(mut e.cdf)
+    e.count += 1
+    out
+}
+
+/// Appends the last frame as a decoder shows it: the planes one after another, without borders.
+pub fn Encoder.shown(e: Encoder, mut out: Vec<u8>) {
+    let p: av1.picture.Picture = e.refs[e.last]
+    for y in 0..p.height {
+        let at: u64 = p.y0() + y * p.stride
+        out.push_bytes(p.y[at..at + p.width])
+    }
+    for k in 0..2 {
+        for y in 0..(p.height + 1) / 2 {
+            let at: u64 = p.u0() + y * p.stride + k * p.stride / 2
+            out.push_bytes(p.uv[at..at + (p.width + 1) / 2])
+        }
+    }
+}
+
+// Assembles the tiles into a new reference picture, filtering the edges between them.
+fn Encoder.collect(mut e: Encoder, key: bool, f: av1.deblock.Strength, cells: u64) needs { std.tasks.Tasks } {
+    // The one picture that is neither reference.
+    let n: u64 = if e.last != 0 && e.golden != 0 { 0 } else if e.last != 1 && e.golden != 1 { 1 } else { 2 }
+    e.last = n
+    if key { e.golden = n }
+    let p: av1.picture.Picture = std.mem.replace(mut e.refs[n], av1.picture.Picture {})
+    let s: u64 = p.stride
+    let w: u64 = p.width
+    let pad: u64 = av1.picture.PAD
+    let tall: u64 = e.tiles[0].rows
+    let rows: u64 = p.rows
+    std.tasks.par_for_chunks_mut(mut p.y, 64 * s) { k, mut c =>
+        let r: u64 = k * 64
+        if r >= pad && r < pad + rows {
+            let t = e.tiles[(r - pad) / tall]
+            for i in 0..64 { std.slice.copy_bytes(mut c[i * s + pad..i * s + pad + w], t.y[(r - pad - t.top + i) * t.stride..(r - pad - t.top + i) * t.stride + w]) }
+        }
+    }
+    let cw: u64 = (w + 1) / 2
+    std.tasks.par_for_chunks_mut(mut p.uv, 32 * s) { k, mut c =>
+        let r: u64 = k * 64
+        if r >= pad && r < pad + rows {
+            let t = e.tiles[(r - pad) / tall]
+            for i in 0..64 {
+                let o: u64 = i / 2 * s + pad / 2 + (i & 1) * s / 2
+                let from: u64 = ((r - pad - t.top) / 2 + i / 2) * t.stride + (i & 1) * t.stride / 2
+                std.slice.copy_bytes(mut c[o..o + cw], t.uv[from..from + cw])
+            }
+        }
+    }
+    if f.y > 0 {
+        for i in 1..e.tiles.len() {
+            let y: u64 = e.tiles[i].top
+            let up = e.tiles[i - 1]
+            for c in 0..cells {
+                let at: u64 = p.y0() + y * s + c * 8
+                let ua: u64 = p.u0() + y / 2 * s + c * 4
+                av1.deblock.above(mut p.y, at, mut p.uv, ua, s, up.mi[(up.rows / 8 - 1) * up.mi_stride + c].size, e.tiles[i].mi[c].size, f)
+            }
+        }
+    }
+    p.cap()
+    std.tasks.par_for_chunks_mut(mut p.y, 64 * s) { _, mut c =>
+        for i in 0..64 { av1.picture.widen(mut c, i * s + pad, w, pad, (i + 1) * s) }
+    }
+    std.tasks.par_for_chunks_mut(mut p.uv, 32 * s) { _, mut c =>
+        for i in 0..64 { av1.picture.widen(mut c, i / 2 * s + pad / 2 + (i & 1) * s / 2, cw, pad / 2, i / 2 * s + (i & 1) * s / 2 + s / 2) }
+    }
+    for i in 0..e.tiles.len() {
+        let y: u64 = e.tiles[i].top
+        for r in 0..e.tiles[i].rows / 16 {
+            for c in 0..p.mv_cols { p.mv[(y / 16 + r) * p.mv_cols + c] = e.tiles[i].mi[r * 2 * e.tiles[i].mi_stride + c * 2].mv }
+        }
+    }
+    e.refs[n] = p
+}
+
+// Each CDF's adaptation counter starts again with every frame.
+fn clear_counts(mut cdf: Vec<u16>) {
+    for r in av1.tab.ROWS {
+        let at: u64 = r.0
+        for _ in 0..r.1 {
+            at += r.2
+            cdf[at - 1] = 0
+        }
+    }
+}

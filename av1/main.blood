@@ -1,0 +1,293 @@
+// Command line: Y4M in, IVF out.
+namespace av1
+
+const USAGE: str = """
+Usage: av1enc [-q N] [-g N] [--live] INPUT.y4m OUTPUT.ivf
+
+Encodes 8-bit 4:2:0 video as AV1. Use - for standard input or output.
+
+  -q N      quantiser, 1 (best) to 255 (smallest); 110 if not given
+  -g N      frames from one key frame to the next; 240 if not given
+  --live    finish each frame before starting the next, as is always done with standard input;
+            files are otherwise encoded several key-frame intervals at a time
+  --recon F also write the frames as a decoder should show them, as raw planar 4:2:0, to check
+            decoders against; needs a file as input and implies --live
+"""
+
+struct Options {
+    input: str = ""
+    output: str = ""
+    q: u64 = 110
+    gop: u64 = 240
+    live: bool = false
+    recon: str = ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+            std.sys.Stdio.eprintln(USAGE.trim().clone())
+            return 0
+        }
+        let o: Options = options(args) catch {
+            av1.y4m.Refused { why } => {
+                std.sys.Stdio.eprintln("av1enc: $why\n\n${USAGE.trim()}")
+                return 2
+            }
+        }
+        try {
+            run(o)?
+            0u8
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("av1enc: could not read or write ${if path.is_empty() { "the video" } else { path }}")
+                1u8
+            }
+            av1.y4m.Refused { why } => {
+                std.sys.Stdio.eprintln("av1enc: can't encode ${o.input}: $why")
+                1u8
+            }
+        }
+    }
+}
+
+fn options(args: Vec<str>) -> Options fails { av1.y4m.Refused } {
+    let o = Options {}
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1
+        if a == "-q" || a == "-g" {
+            let n: u64 = if i < args.len() { std.num.parse_u64(args[i]) ?? 0 } else { 0 }
+            i += 1
+            if n == 0 || a == "-q" && n > 255 { fail av1.y4m.Refused { why: "$a needs a number${if a == "-q" { " from 1 to 255" } else { "" }}" } }
+            if a == "-q" { o.q = n } else { o.gop = n }
+        } else if a == "--live" {
+            o.live = true
+        } else if a == "--recon" && i < args.len() {
+            o.recon = args[i].clone()
+            o.live = true
+            i += 1
+        } else if a.len() > 1 && a.starts_with("-") {
+            fail av1.y4m.Refused { why: "unknown option $a" }
+        } else {
+            names.push(a)
+        }
+    }
+    if names.len() != 2 { fail av1.y4m.Refused { why: "expected an input and an output" } }
+    o.input = names[0].clone()
+    o.output = names[1].clone()
+    if o.input == "-" && !o.recon.is_empty() { fail av1.y4m.Refused { why: "--recon needs a file as input" } }
+    o
+}
+
+// Where the encoded video goes; nothing means standard output.
+fn send(to: Option<std.os.Fd>, b: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if to is .Some(fd) { std.sys.Fs.write_all(fd, b)? } else { std.sys.Stdio.write_out(b)? }
+}
+
+fn run(o: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, av1.y4m.Refused } {
+    let start: u64 = std.perf.now_ns()
+    let total: (u64, u64) = if o.input == "-" { stream(o)? } else { file(o)? }
+    let ms: u64 = std.num.max((std.perf.now_ns() - start) / 1000000, 1)
+    std.sys.Stdio.eprintln("${total.0} frames, ${total.1} bytes, ${total.0 * 1000 / ms} frames a second")
+}
+
+fn open_out(o: Options) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if o.output == "-" { .None } else { .Some(std.sys.Fs.open(o.output, .Truncate)?) }
+}
+
+fn close_out(move out: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move out {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+// Encodes a file, which is read at several places at once.
+fn file(o: Options) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, av1.y4m.Refused } {
+    let fd: std.os.Fd = std.sys.Fs.open(o.input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let len: u64 = std.sys.Fs.size(fd)?
+    let head: Vec<u8> = std.sys.Fs.read_exact_at(fd, 0, std.num.min(len, 1024))?
+    let .Some(first) = av1.y4m.header_len(head) else { fail av1.y4m.Refused { why: "it is not Y4M" } }
+    let line: str = std.text.from_utf8_slice(head[0..first]) catch { std.Malformed { .. } => fail av1.y4m.Refused { why: "it is not Y4M" } }
+    let video: av1.bits.Video = av1.y4m.parse(line)?
+    let step: u64 = av1.y4m.frame_size(video) + av1.y4m.MARK.len()
+    let count: u64 = (len - first) / step
+    if count == 0 { fail av1.y4m.Refused { why: "it has no complete frame" } }
+    let out: Option<std.os.Fd> = open_out(o)?
+    defer close_out(move out)
+    send(out, av1.ivf.header(video, count))?
+    let cfg = av1.encoder.Config { video, q: o.q, gop: o.gop }
+    let width: u64 = std.tasks.Tasks.width()
+    let gops: u64 = (count + o.gop - 1) / o.gop
+    let bytes: u64 = 0
+    // Enough tiles that threads left without an interval of their own can help with another.
+    let tiles: u64 = if o.live { width } else { std.num.clamp((2 * width + gops - 1) / gops, 1, width) }
+    let keep: bool = !o.recon.is_empty()
+    let shown: Vec<u8> = []
+    let batch: u64 = if o.live { 1 } else { width * 4 }
+    let g: u64 = 0
+    while g < gops {
+        let todo: Vec<u64> = []
+        for k in g..std.num.min(g + batch, gops) { todo.push(k) }
+        g += batch
+        let done: Vec<Option<Part>> = std.tasks.par_map_dynamic(todo, 1) { k =>
+            let from: u64 = k * o.gop
+            interval(fd, first, step, cfg, from, std.num.min(from + o.gop, count), tiles, keep) catch {
+                std.sys.IoError { .. } => .None
+                av1.y4m.Refused { .. } => .None
+            }
+        }
+        for d in done {
+            let .Some(p) = d else { fail av1.y4m.Refused { why: "a frame could not be read" } }
+            send(out, p.packets)?
+            bytes += p.packets.len()
+            shown.push_bytes(p.shown)
+        }
+    }
+    if keep { std.sys.Fs.write(o.recon, shown)? }
+    (count, bytes)
+}
+
+// An encoded stretch of video, and if asked for, what a decoder shows for it.
+struct Part {
+    packets: Vec<u8>
+    shown: Vec<u8>
+}
+
+// Encodes frames `from` up to `to`, starting with a key frame.
+fn interval(fd: std.os.Fd, first: u64, step: u64, cfg: av1.encoder.Config, from: u64, to: u64, tiles: u64, keep: bool) -> Option<Part> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, av1.y4m.Refused } {
+    let e = av1.encoder.Encoder.new(cfg, tiles)
+    let src = av1.picture.Picture.new(cfg.video.width, cfg.video.height)
+    let out: Vec<u8> = []
+    let shown: Vec<u8> = []
+    let raw = std.bytes.Bytes.with_capacity(step)
+    for i in from..to {
+        raw.clear()
+        while raw.len() < step {
+            let n: u64 = std.sys.Fs.read_at(fd, first + i * step + raw.len(), step - raw.len(), mut raw)?
+            if n == 0 { fail av1.y4m.Refused { why: "it is cut short" } }
+        }
+        let mark: u64 = av1.y4m.MARK.len()
+        for k in 0..mark {
+            if raw.view_of()[k] != av1.y4m.MARK.byte(k) { fail av1.y4m.Refused { why: "its frames have headers of their own" } }
+        }
+        src.fill(raw.view_of()[mark..step])
+        av1.ivf.push(mut out, e.frame(src), i)
+        if keep { e.shown(mut shown) }
+    }
+    .Some(Part { packets: out, shown })
+}
+
+// Standard input, read a frame ahead.
+struct Source {
+    raw: std.bytes.Bytes
+    // Bytes of `raw` already used.
+    at: u64 = 0
+    ended: bool = false
+}
+
+// Reads until `n` unused bytes are there; false if the input ends first.
+fn Source.want(mut s: Source, n: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while s.raw.len() - s.at < n && !s.ended {
+        if std.sys.Stdio.read_in(mut s.raw)? == 0 { s.ended = true }
+    }
+    s.raw.len() - s.at >= n
+}
+
+// Drops the used bytes.
+fn Source.trim(mut s: Source) {
+    let rest = std.bytes.Bytes.with_capacity(s.raw.len())
+    rest.push_bytes(s.raw.view_of()[s.at..s.raw.len()])
+    s.raw = rest
+    s.at = 0
+}
+
+// The next frame in `p`, or false at the end.
+fn Source.frame(mut s: Source, mut p: av1.picture.Picture, size: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, av1.y4m.Refused } {
+    let mark: u64 = av1.y4m.MARK.len()
+    if !s.want(mark)? { return false }
+    for k in 0..mark - 1 {
+        if s.raw.view_of()[s.at + k] != av1.y4m.MARK.byte(k) { fail av1.y4m.Refused { why: "a frame is not where it should be" } }
+    }
+    // A frame may have settings of its own before the newline.
+    s.at += mark - 1
+    while s.want(1)? && s.raw.view_of()[s.at] != '\n' { s.at += 1 }
+    s.at += 1
+    if !s.want(size)? { return false }
+    p.fill(s.raw.view_of()[s.at..s.at + size])
+    s.at += size
+    if s.at > size { s.trim() }
+    true
+}
+
+// Encodes standard input as it arrives, reading the next frame meanwhile.
+fn stream(o: Options) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, av1.y4m.Refused } {
+    let s = Source { raw: std.bytes.Bytes.new() }
+    let first: u64 = 0
+    while first == 0 && !s.ended && s.raw.len() < 65536 {
+        let _ = s.want(s.raw.len() + 1)?
+        first = av1.y4m.header_len(s.raw.view_of()) ?? 0
+    }
+    if first == 0 { fail av1.y4m.Refused { why: "it is not Y4M" } }
+    let line: str = std.text.from_utf8_slice(s.raw.view_of()[0..first]) catch { std.Malformed { .. } => fail av1.y4m.Refused { why: "it is not Y4M" } }
+    let video: av1.bits.Video = av1.y4m.parse(line)?
+    let rest: Vec<u8> = []
+    rest.push_bytes(s.raw.view_of()[first..s.raw.len()])
+    let size: u64 = av1.y4m.frame_size(video)
+    let e = av1.encoder.Encoder.new(av1.encoder.Config { video, q: o.q, gop: o.gop }, std.tasks.Tasks.width())
+    let out: Option<std.os.Fd> = open_out(o)?
+    defer close_out(move out)
+    send(out, av1.ivf.header(video, 0))?
+    let count: u64 = 0
+    let bytes: u64 = 0
+    // Pictures go round: filled by the reader, encoded here, and back.
+    let full: std.sync.Channel<av1.picture.Picture> = std.sync.Channel.new(2)
+    defer std.sync.Channel.release(move full)
+    let spare: std.sync.Channel<av1.picture.Picture> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move spare)
+    for _ in 0..3 { let _ = spare.try_send(move av1.picture.Picture.new(video.width, video.height)) }
+    let broken: Option<std.sys.IoError> = .None
+    scope {
+        let reader = fork { feed(rest, size, full, spare)? }
+        loop {
+            let src: av1.picture.Picture = full.recv() catch { std.sync.ChannelClosed { .. } => break }
+            let b: Vec<u8> = []
+            av1.ivf.push(mut b, e.frame(src), count)
+            let _ = spare.try_send(move src)
+            send(out, b) catch {
+                e => {
+                    broken = .Some(e)
+                    break
+                }
+            }
+            count += 1
+            bytes += b.len()
+        }
+        // Whatever stopped this side must also stop the reader.
+        std.sync.Channel.close(spare)
+        match std.tasks.Task.join(move reader) {
+            .Ok(_) => {}
+            .Err(why) => fail why
+        }
+    }
+    if broken is .Some(e) { fail e.clone() }
+    (count, bytes)
+}
+
+// Reads frames until the input ends; `rest` is what was already read.
+fn feed(rest: Vec<u8>, size: u64, full: std.sync.Channel<av1.picture.Picture>, spare: std.sync.Channel<av1.picture.Picture>) needs { std.sys.Stdio } fails { av1.y4m.Refused } {
+    defer std.sync.Channel.close(full)
+    let s = Source { raw: std.bytes.Bytes.new() }
+    s.raw.push_bytes(rest)
+    loop {
+        let p: av1.picture.Picture = spare.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let more: bool = s.frame(mut p, size) catch { std.sys.IoError { .. } => fail av1.y4m.Refused { why: "it could not be read" }, _ => ? }
+        if !more { return }
+        if full.send(move p) is .Err(_) { return }
+    }
+}

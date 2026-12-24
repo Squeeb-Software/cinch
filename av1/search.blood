@@ -1,0 +1,322 @@
+// Motion search: whole-pixel vectors for each 16x16 area, then the partition that costs least.
+namespace av1.search
+
+/// A motion vector in whole pixels.
+@derive(Copy, Eq)
+pub struct Step {
+    pub r: i32 = 0
+    pub c: i32 = 0
+}
+
+/// Search results for one superblock: a vector and cost for each 8x8, 16x16, 32x32 and 64x64 area, in
+/// coding order.
+pub struct State {
+    mv8: [Step; 64] = [Step {}; 64]
+    mv16: [Step; 16] = [Step {}; 16]
+    mv32: [Step; 4] = [Step {}; 4]
+    mv64: Step = Step {}
+    c16: [f32; 16] = [0.0; 16]
+    s16: [u32; 16] = [0; 16]
+    split16: [bool; 16] = [false; 16]
+    split32: [bool; 4] = [false; 4]
+    split64: bool = false
+    /// Whole-pixel vectors of the tile's 16x16 areas, with a border of one.
+    pub grid: Vec<Step> = []
+    pub grid_stride: u64 = 0
+}
+
+/// What the search needs to know about the frame.
+pub struct Area {
+    pub src_at: u64
+    pub src_stride: u64
+    pub ref_at: u64
+    pub ref_stride: u64
+    pub x: u64
+    pub y: u64
+    /// Frame size, rounded up to 8.
+    pub w8: u64
+    pub h8: u64
+    /// Index of the superblock's first area in `grid`.
+    pub cell: u64
+    pub lambda: f32
+    pub head: f32
+    /// Difference in each quarter below which a superblock is taken whole at once.
+    pub calm: f32
+}
+
+@overflow(wrap)
+@inline(always)
+fn bits(v: i32) -> u32 { 32 - std.u32.leading_zeros((if v < 0 { 0 - v } else { v }).to_u32()) }
+
+/// Rough price in bits of moving from `p` to `v`, both in whole pixels.
+@overflow(wrap)
+@inline(always)
+pub fn price(v: Step, p: Step) -> f32 { (2 * (bits(v.r - p.r) + bits(v.c - p.c)) + 1).to_f32() }
+
+@overflow(wrap)
+@inline(always)
+fn offset(v: Step, stride: u64) -> u64 { (v.r.to_i64() * stride.to_i64() + v.c.to_i64()).to_u64() }
+
+@overflow(wrap)
+@inline(always)
+fn at_ref(a: Area, x: u64, y: u64, v: Step) -> u64 { a.ref_at + y * a.ref_stride + x + offset(v, a.ref_stride) }
+
+// Keeps every block of the superblock inside the reference's border.
+@overflow(wrap)
+fn limit(a: Area, v: Step) -> Step {
+    let x: i32 = a.x.to_i32()
+    let y: i32 = a.y.to_i32()
+    Step {
+        r: std.num.clamp(std.num.clamp(v.r, 0 - y - 72, a.h8.to_i32() - y + 8), 0 - 1000, 1000)
+        c: std.num.clamp(std.num.clamp(v.c, 0 - x - 72, a.w8.to_i32() - x + 8), 0 - 1000, 1000)
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn sad_at(a: Area, src: [u8], ref: [u8], x: u64, y: u64, n: u64, v: Step) -> u32 {
+    av1.pred.sad(src, a.src_at + y * a.src_stride + x, a.src_stride, ref, at_ref(a, x, y, v), a.ref_stride, n)
+}
+
+/// Horizontal and vertical position of area `i` in coding order.
+@overflow(wrap)
+@inline(always)
+pub fn zx(i: u64) -> u64 { (i & 1) | ((i >> 1) & 2) | ((i >> 2) & 4) }
+@overflow(wrap)
+@inline(always)
+pub fn zy(i: u64) -> u64 { zx(i >> 1) }
+
+/// Searches one superblock. `old` holds the last frame's vectors for the same areas.
+@overflow(wrap)
+pub fn State.run(mut s: State, a: Area, src: [u8], ref: [u8], old: [av1.picture.Mv], old_at: u64, old_stride: u64) {
+    if s.calm(a, src, ref, old[old_at + old_stride + 1]) { return }
+    for i in 0..16 {
+        let x: u64 = zx(i) * 16
+        let y: u64 = zy(i) * 16
+        let g: u64 = a.cell + zy(i) * s.grid_stride + zx(i)
+        if a.x + x >= a.w8 || a.y + y >= a.h8 {
+            s.mv16[i] = s.grid[g - 1]
+            s.grid[g] = s.grid[g - 1]
+            s.c16[i] = 0.0
+            s.s16[i] = 0
+            continue
+        }
+        let left: Step = s.grid[g - 1]
+        let up: Step = s.grid[g - s.grid_stride]
+        let near: Step = s.grid[g - s.grid_stride + 1]
+        let o: av1.picture.Mv = old[old_at + zy(i) * old_stride + zx(i)]
+        let was = Step { r: (o.r + 4) >> 3, c: (o.c + 4) >> 3 }
+        // The middle of the three neighbours, as the vector the block is likely to be predicted from.
+        let guess = Step { r: middle(left.r, up.r, near.r), c: middle(left.c, up.c, near.c) }
+        let best: Step = limit(a, guess)
+        let sad: u32 = sad_at(a, src, ref, x, y, 16, best)
+        let cost: f32 = sad.to_f32() + a.lambda * price(best, guess)
+        for t in [Step {}, left, up, near, was] {
+            let v: Step = limit(a, t)
+            if v == best { continue }
+            let d: u32 = sad_at(a, src, ref, x, y, 16, v)
+            let c: f32 = d.to_f32() + a.lambda * price(v, guess)
+            if c < cost {
+                cost = c
+                sad = d
+                best = v
+            }
+        }
+        if sad > 1536 { wide(a, src, ref, x, y, guess, mut best, mut cost, mut sad) }
+        if sad > 128 { settle(a, src, ref, x, y, 16, guess, mut best, mut cost, mut sad, 12) }
+        s.mv16[i] = best
+        s.c16[i] = cost
+        s.s16[i] = sad
+        s.grid[g] = best
+    }
+    s.partition(a, src, ref)
+}
+
+// Tries the superblock whole with its neighbours' vectors; true if one is good enough to stop there.
+@overflow(wrap)
+fn State.calm(mut s: State, a: Area, src: [u8], ref: [u8], o: av1.picture.Mv) -> bool {
+    if a.x + 64 > a.w8 || a.y + 64 > a.h8 { return false }
+    let was = Step { r: (o.r + 4) >> 3, c: (o.c + 4) >> 3 }
+    let best: Step = Step {}
+    let cost: u32 = 0xFFFFFFFF
+    let tried: Step = Step { r: 9999, c: 0 }
+    for t in [s.grid[a.cell - 1], was, s.grid[a.cell - s.grid_stride], Step {}] {
+        let v: Step = limit(a, t)
+        if v == tried || v == best && cost != 0xFFFFFFFF { continue }
+        tried = v
+        let sum: u32 = 0
+        let good: bool = for q in 0..4 {
+            let d: u32 = sad_at(a, src, ref, (q & 1) * 32, (q >> 1) * 32, 32, v)
+            sum += d
+            if d.to_f32() > a.calm { break false }
+        } else {
+            true
+        }
+        if good && sum < cost {
+            cost = sum
+            best = v
+        }
+    }
+    if cost == 0xFFFFFFFF { return false }
+    s.split64 = false
+    s.mv64 = best
+    for i in 0..16 { s.grid[a.cell + (i >> 2) * s.grid_stride + (i & 3)] = best }
+    true
+}
+
+fn middle(a: i32, b: i32, c: i32) -> i32 { std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c)) }
+
+// Steps to the best of four neighbours until none is better.
+@overflow(wrap)
+fn settle(a: Area, src: [u8], ref: [u8], x: u64, y: u64, n: u64, guess: Step, mut best: Step, mut cost: f32, mut sad: u32, most: u64) {
+    let from: Step = best
+    for _ in 0..most {
+        let mid: Step = best
+        for d in [Step { r: 0, c: -1 }, Step { r: 0, c: 1 }, Step { r: -1, c: 0 }, Step { r: 1, c: 0 }] {
+            let v: Step = limit(a, Step { r: mid.r + d.r, c: mid.c + d.c })
+            if v == from || v == mid { continue }
+            let e: u32 = sad_at(a, src, ref, x, y, n, v)
+            let c: f32 = e.to_f32() + a.lambda * price(v, guess)
+            if c < cost {
+                cost = c
+                sad = e
+                best = v
+            }
+        }
+        if best == mid { return }
+        from = mid
+    }
+}
+
+// Looks further out in shrinking steps, for motion the neighbours do not predict.
+@overflow(wrap)
+fn wide(a: Area, src: [u8], ref: [u8], x: u64, y: u64, guess: Step, mut best: Step, mut cost: f32, mut sad: u32) {
+    let size: i32 = 16
+    while size >= 2 {
+        let mid: Step = best
+        for d in [
+            Step { r: 0, c: -1 }, Step { r: 0, c: 1 }, Step { r: -1, c: 0 }, Step { r: 1, c: 0 }
+            Step { r: -1, c: -1 }, Step { r: -1, c: 1 }, Step { r: 1, c: -1 }, Step { r: 1, c: 1 }
+        ] {
+            let v: Step = limit(a, Step { r: mid.r + d.r * size, c: mid.c + d.c * size })
+            let e: u32 = sad_at(a, src, ref, x, y, 16, v)
+            let c: f32 = e.to_f32() + a.lambda * price(v, guess)
+            if c < cost {
+                cost = c
+                sad = e
+                best = v
+            }
+        }
+        if best == mid { size = size >> 1 }
+    }
+}
+
+// Merges areas that move together and splits those that do not.
+@overflow(wrap)
+fn State.partition(mut s: State, a: Area, src: [u8], ref: [u8]) {
+    // Fixed price of a block's own mode information.
+    let head: f32 = a.lambda * a.head
+    for i in 0..16 {
+        s.split16[i] = false
+        let x: u64 = zx(i) * 16
+        let y: u64 = zy(i) * 16
+        // A block may hang over the frame's edge by less than half.
+        if a.x + x + 8 >= a.w8 || a.y + y + 8 >= a.h8 {
+            s.split16[i] = true
+            for q in 0..4 { s.mv8[i * 4 + q] = s.mv16[i] }
+            continue
+        }
+        if s.s16[i] < 768 { continue }
+        let whole: Step = s.mv16[i]
+        let g: u64 = a.cell + zy(i) * s.grid_stride + zx(i)
+        let sum: f32 = head * 3.0
+        for q in 0..4 {
+            let bx: u64 = x + (q & 1) * 8
+            let by: u64 = y + (q >> 1) * 8
+            let best: Step = whole
+            let sad: u32 = sad_at(a, src, ref, bx, by, 8, best)
+            let cost: f32 = sad.to_f32() + a.lambda
+            for t in [s.grid[g - 1], s.grid[g - s.grid_stride], s.grid[g - s.grid_stride + 1]] {
+                let v: Step = limit(a, t)
+                if v == best { continue }
+                let e: u32 = sad_at(a, src, ref, bx, by, 8, v)
+                let c: f32 = e.to_f32() + a.lambda * price(v, whole)
+                if c < cost {
+                    cost = c
+                    sad = e
+                    best = v
+                }
+            }
+            settle(a, src, ref, bx, by, 8, whole, mut best, mut cost, mut sad, 3)
+            s.mv8[i * 4 + q] = best
+            sum += cost
+        }
+        if sum < s.c16[i] {
+            s.split16[i] = true
+            s.c16[i] = sum
+        }
+    }
+    let total: f32 = 0.0
+    for i in 0..4 {
+        let x: u64 = zx(i) * 32
+        let y: u64 = zy(i) * 32
+        let parts: f32 = s.c16[i * 4] + s.c16[i * 4 + 1] + s.c16[i * 4 + 2] + s.c16[i * 4 + 3] + head * 3.0
+        s.split32[i] = true
+        if a.x + x + 16 >= a.w8 && a.x + x < a.w8 || a.y + y + 16 >= a.h8 && a.y + y < a.h8 {
+            total += parts
+            continue
+        }
+        if a.x + x >= a.w8 || a.y + y >= a.h8 { continue }
+        let best: Step = Step {}
+        let cost: f32 = 1.0e30
+        for q in 0..4 {
+            let v: Step = s.mv16[i * 4 + q]
+            if q > 0 && v == best { continue }
+            let c: f32 = sad_at(a, src, ref, x, y, 32, v).to_f32() + a.lambda * 4.0
+            if c < cost {
+                cost = c
+                best = v
+            }
+        }
+        s.mv32[i] = best
+        if cost <= parts {
+            s.split32[i] = false
+            total += cost
+        } else {
+            total += parts
+        }
+    }
+    s.split64 = true
+    if a.x + 32 >= a.w8 || a.y + 32 >= a.h8 { return }
+    if s.split32[0] || s.split32[1] || s.split32[2] || s.split32[3] { return }
+    let best: Step = Step {}
+    let cost: f32 = 1.0e30
+    for q in 0..4 {
+        let v: Step = s.mv32[q]
+        if q > 0 && v == best { continue }
+        let c: f32 = sad_at(a, src, ref, 0, 0, 64, v).to_f32() + a.lambda * 4.0
+        if c < cost {
+            cost = c
+            best = v
+        }
+    }
+    s.mv64 = best
+    if cost <= total + head * 3.0 { s.split64 = false }
+}
+
+/// Whether the area of `n` pixels at (`x`, `y`) in the superblock is divided further, and its vector if not.
+@overflow(wrap)
+pub fn State.look(s: State, x: u64, y: u64, n: u64) -> Option<Step> {
+    let i: u64 = 0
+    let size: u64 = 32
+    while size >= n {
+        i = i * 4 + (if x & size != 0 { 1 } else { 0 }) + (if y & size != 0 { 2 } else { 0 })
+        size = size >> 1
+    }
+    match n {
+        64 => if s.split64 { .None } else { .Some(s.mv64) }
+        32 => if s.split32[i] { .None } else { .Some(s.mv32[i]) }
+        16 => if s.split16[i] { .None } else { .Some(s.mv16[i]) }
+        _ => .Some(s.mv8[i])
+    }
+}
