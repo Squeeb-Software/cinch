@@ -13,33 +13,38 @@ Open an [issue](https://github.com/Squeeb-Software/cinch/issues/new/choose) and 
 
 ## Development
 
-Cinch is one Python file, [`cinch.py`](cinch.py), using GTK 3 through PyGObject. Run it from the checkout:
+Cinch is written in [Blood](https://github.com/anomalyco/blood), in the [`blood`](blood) folder. Its
+[README](blood/README.md) lists the files and what building needs. On Debian, that is Blood 0.0.21 and
+wgpu-native 29 (see [`scripts/get-build-deps.sh`](scripts/get-build-deps.sh) for the versions CI uses), and:
 
 ```bash
-sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 ffmpeg pyflakes3 shellcheck lintian
-./cinch.py
+sudo apt install clang lld libxcb1-dev libwayland-dev libxkbcommon-dev libharfbuzz-dev libfontconfig-dev \
+  libfreetype-dev ffmpeg zenity shellcheck lintian fakeroot dpkg-dev
 ```
 
-Before opening a pull request:
+[`cinch.py`](cinch.py) is Cinch 1.1, kept because the tests compare the ffmpeg commands of both.
+
+Run `blood pkg fetch` in `blood/` once, to get Blood UI. Before opening a pull request:
 
 ```bash
-pyflakes3 cinch.py
-shellcheck build-deb.sh scripts/*.sh
+(cd blood && export BLOOD_CC="$PWD/linux-cc" && blood check && blood test)
+shellcheck build-deb.sh scripts/*.sh blood/linux-cc
 ./build-deb.sh && lintian dist/*.deb
 ```
 
-CI runs the same checks on every push and pull request.
+CI runs the same checks on every push and pull request, then installs the package on Debian and Ubuntu and
+encodes a video with it.
 
 - Keep pull requests focused on one change.
-- Match the existing code style (PEP 8, 110-column lines).
+- Match the existing code style.
 - Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) for user-visible changes.
 
 By contributing you agree that your work is released under the [GPL-3.0-or-later](LICENSE) license.
 
 ## Releasing (maintainers)
 
-1. Update `__version__` in `cinch.py`, the version in `packaging/cinch.1`, and add a `<release>` to
-   `packaging/io.github.librelifecode.cinch.metainfo.xml`.
+1. Update `VERSION` in `blood/catalog.blood`, `version` in `blood/package.blood` and the version in
+   `packaging/cinch.1`, and add a `<release>` to `packaging/io.github.librelifecode.cinch.metainfo.xml`.
 2. Move the **Unreleased** notes in `CHANGELOG.md` under a new version heading.
 3. Commit, then tag and push:
 
@@ -50,7 +55,7 @@ By contributing you agree that your work is released under the [GPL-3.0-or-later
 
 The [Release workflow](.github/workflows/release.yml) then:
 
-- builds and lints the `.deb`
+- builds and lints the `.deb`, and tries it on each supported system
 - creates the GitHub release, using that version's CHANGELOG section as the notes
 - adds the package to the apt repository on the `gh-pages` branch and signs it with the `APT_SIGNING_KEY` secret
 

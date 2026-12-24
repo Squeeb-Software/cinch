@@ -15,7 +15,7 @@
     </p>
     <ul>
       <li>H.264, HEVC and AV1 on an NVIDIA GPU (NVENC)</li>
-      <li>AV1 and VP9 on the CPU (SVT-AV1, libvpx)</li>
+      <li>AV1 and VP9 on the CPU (av1enc, SVT-AV1, libvpx)</li>
       <li>MP4, MKV, WebM or MOV output, keeping audio and subtitles</li>
       <li>DVD-Video MPEG-2 output in NTSC or PAL</li>
       <li>Two-pass encoding</li>
@@ -38,6 +38,16 @@
     <binary>cinch</binary>
   </provides>
   <releases>
+    <release version="2.0.0" date="2026-12-24">
+      <description>
+        <p>Cinch is rewritten in Blood, with a new window and a much faster AV1 encoder.</p>
+        <ul>
+          <li>New AV1 encoder, av1enc, which is the default for AV1</li>
+          <li>New window, drawn on the GPU</li>
+          <li>Needs a 64-bit Intel or AMD processor with AVX2, and Debian 12, Ubuntu 24.04 or newer</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-13">
       <description>
         <p>Two-pass encoding, DVD output and a system usage monitor.</p>

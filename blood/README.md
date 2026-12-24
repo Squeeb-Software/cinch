@@ -1,9 +1,8 @@
 # Cinch in Blood
 
-The same drag-and-drop batch video encoder as [`cinch.py`](../cinch.py), rewritten in
-[Blood](https://github.com/anomalyco/blood) with a Blood UI window. It builds the same ffmpeg
-commands, adds the av1enc encoder, and shares its settings and presets with the Python version
-(`~/.config/cinch/settings.json`).
+Cinch 2, written in [Blood](https://github.com/anomalyco/blood) with a Blood UI window. Version 1 was
+[`cinch.py`](../cinch.py), in Python. This version builds the same ffmpeg commands, adds the av1enc encoder,
+and reads the same settings and presets (`~/.config/cinch/settings.json`).
 
 ## Build and run
 
@@ -12,6 +11,7 @@ Run these in this folder:
 
 ```sh
 export BLOOD_CC="$PWD/linux-cc"
+blood pkg fetch
 blood build cinch.main -o ./cinch
 ./cinch [FILE|FOLDER...]
 ```

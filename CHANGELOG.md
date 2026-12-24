@@ -6,6 +6,31 @@ All notable changes to Cinch are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-24
+
+Cinch is rewritten from Python in [Blood](https://github.com/anomalyco/blood), with a new window and a fast AV1 encoder of its own. Settings and saved presets carry over.
+
+### Added
+
+- AV1 encoding with [av1enc](https://github.com/librelifecode/av1enc), which comes with the package. It is the default for AV1: about 170 frames a second at 1080p60 on an 8-core i7-10700F. SVT-AV1 and NVIDIA AV1 can still be chosen, and SVT-AV1 still makes the smallest files. av1enc makes 8-bit video.
+- Two presets for it: "MP4 · AV1 – small and fast (CPU)" and "WebM · AV1 – small and fast (CPU)".
+- "Never bigger than the source" works with av1enc by encoding a file that comes out bigger again at lower quality.
+
+### Changed
+
+- The window is drawn on the GPU with Blood UI instead of GTK.
+- What was in the right-click menu is now in a bar below the list when files are selected.
+- Help for a setting appears below the settings instead of in a tooltip, and the log opens inside the window.
+- Dropping files needs X11 or XWayland. On a desktop with both, Cinch uses XWayland.
+- Codecs that don't fit the container are left out of the list instead of greyed out.
+- Choosing WebM now picks av1enc instead of NVIDIA AV1 or SVT-AV1.
+- Cinch now needs a 64-bit Intel or AMD processor with AVX2 (most since 2015), and Debian 12, Ubuntu 24.04 or newer. Cinch 1.1.0 stays in the apt repository for ARM and older systems: `sudo apt install cinch=1.1.0`.
+
+### Removed
+
+- Columns in the file list can't be resized.
+- Files whose names aren't valid UTF-8 can't be added.
+
 ## [1.1.0] - 2026-12-13
 
 ### Added
@@ -33,6 +58,7 @@ First public release.
 - Debian package with desktop entry, icon, AppStream metadata and man page.
 - Signed apt repository at <https://librelifecode.github.io/cinch>. The package subscribes to it so updates arrive automatically.
 
-[Unreleased]: https://github.com/Squeeb-Software/cinch/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/Squeeb-Software/cinch/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/Squeeb-Software/cinch/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/Squeeb-Software/cinch/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Squeeb-Software/cinch/releases/tag/v1.0.0

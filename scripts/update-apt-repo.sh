@@ -27,7 +27,7 @@ shift
 
 SUITE=stable
 COMPONENT=main
-# Cinch is Architecture: all; list it under every common arch so any system finds it.
+# Cinch 2 is amd64 only. Version 1 is Architecture: all, so the others keep finding that.
 ARCHES="amd64 arm64 armhf i386 all"
 
 install -d "$REPO/pool/$COMPONENT/c/cinch"

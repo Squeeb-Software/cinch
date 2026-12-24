@@ -4,6 +4,7 @@
 
 ## Checklist
 
-- [ ] `pyflakes3 cinch.py` and `shellcheck build-deb.sh scripts/*.sh` pass
+- [ ] In `blood/`, `blood check` and `blood test` pass
+- [ ] `shellcheck build-deb.sh scripts/*.sh blood/linux-cc` passes
 - [ ] Tested by running Cinch and encoding at least one file
 - [ ] Added a line to `CHANGELOG.md` under **Unreleased** (for user-visible changes)

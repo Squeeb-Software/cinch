@@ -5,7 +5,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 # Never let two releases rewrite the apt repository at the same time.
 concurrency:
@@ -16,36 +16,41 @@ env:
   SIGNING_KEY: 9C1CE97F01952954142EF0A452DD07526C157EAE
 
 jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+
   release:
-    name: Build, release and publish to apt
+    name: Release and publish to apt
+    needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     container: debian:trixie
     steps:
       - name: Install tools
         run: |
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends \
-            git ca-certificates gh gnupg lintian fakeroot xz-utils apt-utils dpkg-dev >/dev/null
+            git ca-certificates gh gnupg xz-utils apt-utils dpkg-dev >/dev/null
 
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: cinch-deb
+          path: dist
+
       - name: Check version
         id: version
         run: |
           V="${GITHUB_REF_NAME#v}"
-          grep -qx "__version__ = \"$V\"" cinch.py || {
-            echo "::error::Tag $GITHUB_REF_NAME does not match __version__ in cinch.py"; exit 1; }
+          test -f "dist/cinch_${V}_amd64.deb" || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match VERSION in blood/catalog.blood"; exit 1; }
           grep -q "^## \[$V\]" CHANGELOG.md || {
             echo "::error::CHANGELOG.md has no section for $V"; exit 1; }
           echo "version=$V" >> "$GITHUB_OUTPUT"
-
-      - name: Build .deb
-        run: ./build-deb.sh
-
-      - name: Lintian
-        run: lintian --fail-on error,warning --tag-display-limit 0 dist/*.deb
 
       - name: Release notes and checksums
         run: |
@@ -58,7 +63,7 @@ jobs:
 
           **apt repository (recommended, gets automatic updates):** see the [install instructions](https://github.com/Squeeb-Software/cinch#install).
 
-          **Direct download:** \`sudo apt install ./cinch_${V}_all.deb\`. The package adds the apt repository too.
+          **Direct download:** \`sudo apt install ./cinch_${V}_amd64.deb\`. The package adds the apt repository too.
           NOTES
           (cd dist && sha256sum ./*.deb | sed 's| \./| |' > SHA256SUMS)
           cat notes.md dist/SHA256SUMS

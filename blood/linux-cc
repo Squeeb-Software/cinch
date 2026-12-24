@@ -6,11 +6,11 @@
 # the header's assembly-free branch, so that check stays on, and the libraries are named here.
 #
 # wgpu-native v29 has to be in /usr/local: Blood refuses headers from a home folder here.
-step=link
+step="link"
 for a in "$@"; do
     case "$a" in
-        -fno-gnu-inline-asm) step=package ;;
-        -c | -E | -S | --version | -v | -print-*) [ "$step" = link ] && step=other ;;
+        -fno-gnu-inline-asm) step="package" ;;
+        -c | -E | -S | --version | -v | -print-*) [ "$step" = link ] && step="other" ;;
         --) break ;;
     esac
 done
@@ -23,6 +23,9 @@ case "$step" in
     link)
         [ -e /usr/local/lib/libwgpu_native.so ] && set -- -L/usr/local/lib -lwgpu_native "$@"
         set -- -lwayland-client -lxkbcommon -lxcb -lharfbuzz -lfontconfig -lfreetype "$@"
+        set -- "$(dirname "$0")/glibc-compat.s" "$@"
+        # Where an installed Cinch keeps wgpu-native, looked at before /usr/local/lib.
+        [ -n "$CINCH_LIBDIR" ] && set -- "-Wl,-rpath,$CINCH_LIBDIR" "$@"
         ;;
 esac
 exec clang "$@"

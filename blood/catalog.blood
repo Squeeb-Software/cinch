@@ -2,7 +2,7 @@
 namespace cinch
 
 pub const APP_NAME: str = "Cinch"
-pub const VERSION: str = "1.1.0"
+pub const VERSION: str = "2.0.0"
 
 @derive(Copy, Eq, Show)
 pub enum Container { Mp4, Mkv, Webm, Mov, Dvd }

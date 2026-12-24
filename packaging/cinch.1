@@ -1,4 +1,4 @@
-.TH CINCH 1 "December 2026" "Cinch 1.1.0" "User Commands"
+.TH CINCH 1 "December 2026" "Cinch 2.0.0" "User Commands"
 .SH NAME
 cinch \- drag-and-drop batch video encoder
 .SH SYNOPSIS
@@ -12,7 +12,8 @@ that encodes a queue of videos with one preset.
 Drop files or folders on the window, choose a preset, and press Start.
 .PP
 H.264, HEVC and AV1 are encoded on an NVIDIA GPU (NVENC) when one is
-available; AV1 and VP9 can also be encoded on the CPU (SVT-AV1, libvpx).
+available; AV1 and VP9 can also be encoded on the CPU (av1enc, SVT-AV1,
+libvpx).
 Output can be MP4, MKV, WebM or MOV, and audio and subtitle tracks are kept.
 MPEG-2 program streams for DVD-Video (NTSC or PAL) can be made for burning to
 disc. Two-pass encoding is available for VP9, MPEG-2 and NVENC.

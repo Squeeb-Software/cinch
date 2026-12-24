@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,8 +20,9 @@ jobs:
         run: |
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends \
-            git ca-certificates python3 pyflakes3 shellcheck lintian fakeroot xz-utils \
-            appstream desktop-file-utils >/dev/null
+            git ca-certificates curl unzip python3 pyflakes3 shellcheck lintian fakeroot dpkg-dev xz-utils \
+            appstream desktop-file-utils procps clang lld libc6-dev libxcb1-dev libwayland-dev \
+            libxkbcommon-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev >/dev/null
 
       - uses: actions/checkout@v7
 
@@ -30,12 +32,25 @@ jobs:
           pyflakes3 cinch.py
 
       - name: Shell scripts
-        run: shellcheck build-deb.sh scripts/*.sh
+        run: shellcheck build-deb.sh scripts/*.sh blood/linux-cc
 
       - name: Desktop entry and AppStream metadata
         run: |
           desktop-file-validate packaging/cinch.desktop
           appstreamcli validate --no-net --pedantic packaging/io.github.librelifecode.cinch.metainfo.xml
+
+      - name: Install Blood, wgpu-native and av1enc
+        run: |
+          scripts/get-build-deps.sh
+          echo /opt/blood >> "$GITHUB_PATH"
+
+      - name: Check and test
+        working-directory: blood
+        run: |
+          export BLOOD_CC="$PWD/linux-cc"
+          blood pkg fetch
+          blood check
+          blood test
 
       - name: Build .deb
         run: ./build-deb.sh
@@ -47,3 +62,33 @@ jobs:
         with:
           name: cinch-deb
           path: dist/*.deb
+
+  install:
+    name: Install and encode on ${{ matrix.system }}
+    needs: check
+    runs-on: ubuntu-latest
+    container: ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["debian:bookworm", "debian:trixie", "ubuntu:24.04"]
+        include:
+          - { system: "debian:bookworm", name: bookworm }
+          - { system: "debian:trixie", name: trixie }
+          - { system: "ubuntu:24.04", name: noble }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: cinch-deb
+          path: dist
+
+      - name: Install and encode
+        run: scripts/smoke-test.sh dist/*.deb window.png
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: window-${{ matrix.name }}
+          path: window.png

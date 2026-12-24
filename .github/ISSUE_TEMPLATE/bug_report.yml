@@ -14,7 +14,7 @@ body:
     attributes:
       label: Cinch version
       description: Output of `cinch --version`
-      placeholder: Cinch 1.1.0
+      placeholder: Cinch 2.0.0
     validations:
       required: true
   - type: input
