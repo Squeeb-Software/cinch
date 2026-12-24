@@ -1,0 +1,200 @@
+/// The list of files and what the window can do with it.
+namespace cinch
+
+pub struct Queue {
+    pub jobs: Vec<Job> = []
+    pub shared: Shared = Shared {}
+    /// Set from Start until every file is through or someone presses Stop.
+    pub running: bool = false
+    priv next_id: u64 = 1
+}
+
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    pub total: u64 = 0
+    pub queued: u64 = 0
+    pub active: u64 = 0
+    pub done: u64 = 0
+    pub failed: u64 = 0
+    pub cancelled: u64 = 0
+}
+
+pub fn Queue.counts(q: Queue) -> Counts {
+    let c = Counts { total: q.jobs.len() }
+    for j in q.jobs {
+        match j.state {
+            .Queued => { c.queued += 1 }
+            .Probing | .Running => { c.active += 1 }
+            .Done => { c.done += 1 }
+            .Failed => { c.failed += 1 }
+            .Cancelled => { c.cancelled += 1 }
+        }
+    }
+    c
+}
+
+/// How far along everything is, 0 to 1, or nothing when no file is being encoded.
+pub fn Queue.progress(q: Queue) -> Option<f64> {
+    let c = q.counts()
+    if c.active == 0 { return .None }
+    let sum: f64 = 0.0
+    for j in q.jobs {
+        if j.state is .Failed { sum += 1.0 } else if !(j.state is .Cancelled) { sum += j.progress }
+    }
+    .Some(sum / (c.total - c.cancelled).to_f64())
+}
+
+pub fn Queue.find(q: Queue, id: u64) -> Option<u64> {
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Every video below `root`, in order.
+fn videos_in(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let folders: Vec<str> = [root.clone()]
+    loop {
+        let dir = folders.pop() catch { std.NotFound {} => break }
+        // A folder that can't be read is passed over.
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            let path = std.path.join(dir, e.name)
+            if e.kind is .Dir {
+                folders.push(path)
+            } else if is_video_name(e.name) && (e.kind is .File || is_file(path)) {
+                found.push(path)
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+/// Adds files, and the videos in folders. `explicit` files were picked by name, so they're taken
+/// whatever they are called. Returns how many were added and how many were found.
+pub fn Queue.add_paths(mut q: Queue, paths: [str], explicit: bool) -> (u64, u64) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for p in paths {
+        if is_folder(p) {
+            files.append_move(videos_in(p))
+        } else if is_file(p) && (explicit || is_video_name(p) || paths.len() == 1) {
+            files.push(p.clone())
+        }
+    }
+    let waiting: Set<str> = Set.new()
+    for j in q.jobs {
+        if !j.is_finished() { waiting.insert(j.src.clone()) }
+    }
+    let added: u64 = 0
+    for f in files {
+        let src = std.path.resolve(f) catch { std.sys.IoError { .. } => f.clone() }
+        if !waiting.insert(src.clone()) { continue }
+        q.jobs.push(Job.new(q.next_id, src))
+        q.next_id += 1
+        added += 1
+    }
+    (added, files.len())
+}
+
+/// `clip.mov` becomes `clip_encoded.mp4`, or `clip_encoded (1).mp4` if that is taken.
+pub fn unique_output(src: str, dir: str, suffix: str, ext: str, reserved: Set<str>) -> str needs { std.sys.Fs } {
+    let stem = "${stem_of(src)}$suffix"
+    let path = std.path.join(dir, "$stem$ext")
+    let n: u64 = 1
+    // The source itself exists, so this never picks it.
+    while reserved.contains(path) || (std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        path = std.path.join(dir, "$stem ($n)$ext")
+        n += 1
+    }
+    path
+}
+
+/// Starts queued files until enough are running. Returns the closing message once nothing is left.
+pub fn Queue.pump(mut q: Queue, prefs: Prefs) -> Option<str> needs { std.sys.Fs, Access } {
+    if !q.running { return .None }
+    let active: u64 = 0
+    let reserved: Set<str> = Set.new()
+    for j in q.jobs {
+        if j.is_active() {
+            active += 1
+            reserved.insert(j.dst.clone())
+        }
+    }
+    for i in 0..q.jobs.len() {
+        if active >= prefs.parallel { break }
+        if !(q.jobs[i].state is .Queued) { continue }
+        let src = q.jobs[i].src.clone()
+        let dir = if prefs.out_custom { prefs.out_dir.clone() } else { folder_of(src) }
+        if !can_write(dir) {
+            q.jobs[i].state = .Failed
+            q.jobs[i].message = "Can't write to $dir"
+            continue
+        }
+        let dst = unique_output(src, dir, prefs.suffix, prefs.opts.container.spec().ext, reserved)
+        reserved.insert(dst.clone())
+        q.jobs[i].start(dst, prefs.opts, mut q.shared)
+        active += 1
+    }
+    let c = q.counts()
+    if c.active + c.queued > 0 { return .None }
+    q.running = false
+    if c.done + c.failed == 0 { return .None }
+    .Some("All done: ${c.done} encoded, ${c.failed} failed.")
+}
+
+/// Stops what is running and puts it back in the queue, so Start takes it up again.
+pub fn Queue.stop(mut q: Queue) needs { std.sys.Fs } {
+    q.running = false
+    for i in 0..q.jobs.len() {
+        if !q.jobs[i].is_active() { continue }
+        q.jobs[i].cancel(mut q.shared)
+        q.jobs[i].reset()
+    }
+}
+
+pub fn Queue.hear(mut q: Queue, id: u64, news: ProcNews) needs { std.sys.Fs } {
+    if q.find(id) is .Some(i) { q.jobs[i].hear(news, mut q.shared) }
+}
+
+pub fn Queue.not_started(mut q: Queue, id: u64) needs { std.sys.Fs } {
+    if q.find(id) is .Some(i) { q.jobs[i].not_started() }
+}
+
+pub fn Queue.check_stalls(mut q: Queue) needs { std.sys.Fs } {
+    for i in 0..q.jobs.len() { q.jobs[i].check_stall(mut q.shared) }
+}
+
+pub fn Queue.requeue(mut q: Queue, ids: Set<u64>) {
+    for i in 0..q.jobs.len() {
+        if ids.contains(q.jobs[i].id) && q.jobs[i].is_finished() { q.jobs[i].reset() }
+    }
+}
+
+pub fn Queue.cancel(mut q: Queue, ids: Set<u64>) needs { std.sys.Fs } {
+    for i in 0..q.jobs.len() {
+        if ids.contains(q.jobs[i].id) { q.jobs[i].cancel(mut q.shared) }
+    }
+}
+
+pub fn Queue.remove(mut q: Queue, ids: Set<u64>) needs { std.sys.Fs } {
+    q.cancel(ids)
+    q.jobs = q.jobs.filter { j => !ids.contains(j.id) }
+}
+
+pub fn Queue.clear_finished(mut q: Queue) { q.jobs = q.jobs.filter { j => !j.is_finished() } }
+
+pub fn Queue.take_effects(mut q: Queue) -> Vec<Effect> { std.mem.take(mut q.shared.effects) }
+
+extern service Access {
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access"
+}
+
+/// Whether this user may create files in `dir`.
+pub fn can_write(dir: str) -> bool needs { Access } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => return false }
+        Access.access(path, 2) == 0
+    }
+}

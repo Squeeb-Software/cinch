@@ -1,0 +1,460 @@
+/// What the window shows and how it answers to clicks, keys and timers.
+namespace cinch
+
+/// The drop-down list that is open.
+@derive(Copy, Eq, Show)
+pub enum Menu { None, Preset, Container, Codec, Speed, Height, Audio }
+
+pub enum Dialog {
+    None
+    Notice { title: str, text: str }
+    SavePreset
+    ReplacePreset { name: str }
+    DeletePreset { name: str }
+    Quit { busy: u64 }
+    Log { id: u64 }
+}
+
+pub enum Msg {
+    Tick
+    /// Drag-and-drop messages are waiting.
+    DropReady
+    Toggle { menu: Menu }
+    PickPreset { ix: u64 }
+    PickContainer { c: Container }
+    PickCodec { c: Codec }
+    Quality { value: f32 }
+    PickSpeed { speed: u64 }
+    PickHeight { height: u64 }
+    PickAudio { mode: AudioMode }
+    Subs
+    NoBigger
+    TwoPass
+    Parallel { n: u64 }
+    OutCustom { on: bool }
+    OutDir { text: str }
+    Suffix { text: str }
+    Autostart
+    Browse
+    AddFiles
+    AddFolder
+    Start
+    Stop
+    ClearFinished
+    Row { id: u64, clicks: u32, mods: ui.Mods }
+    SelectAll
+    Deselect
+    PlayOutput
+    OpenOutput
+    OpenSource
+    ShowLog
+    Requeue
+    CancelSelected
+    RemoveSelected
+    AskSavePreset
+    AskDeletePreset
+    PresetName { text: str }
+    /// The dialog's main button.
+    Accept
+    CloseDialog
+    Close
+}
+
+/// Something for `main` to do that needs a process.
+pub enum Ask {
+    Pick { owner: Owner, argv: Vec<str> }
+    Open { path: str }
+}
+
+pub struct App {
+    pub prefs: Prefs
+    pub settings: Settings
+    pub usable: Vec<Codec>
+    pub queue: Queue = Queue {}
+    pub usage: Usage = Usage {}
+    pub theme: ui.tokens.Theme = .Light
+    pub home: str
+    pub menu: Menu = .None
+    pub dialog: Dialog = .None
+    pub draft: str = ""
+    pub selected: Set<u64>
+    /// Where a Shift-click selection starts.
+    pub anchor: u64 = 0
+    pub flash: str = ""
+    /// When the message goes away; 0 keeps it.
+    pub flash_until: u64 = 0
+    /// Files are being held over the window.
+    pub dragging: bool = false
+    pub picking: bool = false
+    pub drop_ready: bool = false
+    pub quit: bool = false
+    /// Processes are running, so the clock ticks faster.
+    pub busy: bool = false
+    pub now: u64 = 0
+    pub asks: Vec<Ask> = []
+}
+
+pub fn App.new(settings: Settings, encoders: Encoders, home: str) -> App {
+    let prefs = settings.prefs(home)
+    let a = App {
+        prefs: Prefs { opts: Opts {}, ..prefs }
+        settings: settings.clone()
+        usable: encoders.usable.clone()
+        home: home.clone()
+        selected: Set.new()
+    }
+    a.set_opts(prefs.opts)
+    if !encoders.nvenc_problem.is_empty() {
+        a.dialog = .Notice {
+            title: "NVENC isn't working"
+            text: "The NVIDIA hardware encoder (NVENC) isn't working: ${encoders.nvenc_problem}\n\nCheck that the NVIDIA driver is loaded (nvidia-smi). The CPU encoders (AV1/VP9) and remuxing still work."
+        }
+    }
+    a
+}
+
+// ---- settings and presets
+
+/// The codecs this machine has that fit in the chosen container.
+pub fn App.codecs(a: App) -> Vec<Codec> {
+    let container = a.prefs.opts.container
+    a.usable.filter { c => container.takes(c) }
+}
+
+fn App.has(a: App, codec: Codec) -> bool { a.usable.contains(codec) }
+
+/// Takes over a preset or saved settings, as far as this machine can follow them.
+pub fn App.set_opts(mut a: App, o: Opts) {
+    a.prefs.opts = o
+    if !a.has(o.vcodec) || !o.container.takes(o.vcodec) { a.first_codec() }
+    let spec = a.prefs.opts.vcodec.spec()
+    if !(spec.kind is .Remux) {
+        a.prefs.opts.quality = std.num.clamp(a.prefs.opts.quality, spec.qmin, spec.qmax)
+    }
+}
+
+fn App.first_codec(mut a: App) {
+    let fitting = a.codecs()
+    if fitting.len() > 0 { a.set_codec(fitting[0]) }
+}
+
+fn App.set_codec(mut a: App, c: Codec) {
+    let spec = c.spec()
+    if c == a.prefs.opts.vcodec { return }
+    a.prefs.opts.vcodec = c
+    if !(spec.kind is .Remux) { a.prefs.opts.quality = spec.q }
+}
+
+pub fn App.set_container(mut a: App, c: Container) {
+    a.prefs.opts.container = c
+    if !c.takes(a.prefs.opts.vcodec) { a.first_codec() }
+}
+
+/// The options as they will be used: two-pass only where the codec has it.
+pub fn App.opts(a: App) -> Opts {
+    let o = a.prefs.opts
+    if o.vcodec.spec().two_pass is .No { o.two_pass = false }
+    o
+}
+
+/// Built-in presets this machine can use, and after them the saved ones.
+pub fn App.presets(a: App) -> Vec<Preset> {
+    let all = builtin_presets().filter { p => a.usable.contains(p.opts.vcodec) }
+    for p in a.settings.user_presets() {
+        if a.has(p.opts.vcodec) { all.push(p.clone()) }
+    }
+    all
+}
+
+pub fn is_builtin(name: str) -> bool { builtin_presets().any { p => p.name == name } }
+
+pub fn App.is_saved(a: App, name: str) -> bool { a.settings.user_presets().any { p => p.name == name } }
+
+/// The preset that matches the current settings, or nothing when they are custom.
+pub fn App.preset(a: App) -> Option<Preset> {
+    let now = a.opts().canonical()
+    a.presets().find { p => p.opts.canonical() == now }
+}
+
+pub fn App.save_settings(mut a: App) needs { std.sys.Fs } {
+    let prefs = a.prefs.clone()
+    prefs.opts = a.opts()
+    a.settings.set_prefs(prefs)
+    a.settings.save()
+}
+
+fn App.save_preset(mut a: App, name: str) needs { std.sys.Fs } {
+    a.settings.save_preset(name, a.opts())
+    a.settings.save()
+    a.dialog = .None
+}
+
+// ---- messages
+
+fn App.say(mut a: App, text: str, seconds: u64) {
+    a.flash = text.clone()
+    a.flash_until = if seconds == 0 { 0 } else { a.now + seconds * 1_000_000_000 }
+}
+
+pub fn App.notice(mut a: App, title: str, text: str) {
+    a.dialog = .Notice { title: title.clone(), text: text.clone() }
+}
+
+// ---- queue
+
+pub fn App.add_paths(mut a: App, paths: [str], explicit: bool) needs { std.sys.Fs, Access } {
+    let (added, found) = a.queue.add_paths(paths, explicit)
+    if paths.len() > 0 && found == 0 { a.say("No video files found in what was added.", 5) }
+    if added > 0 && a.prefs.autostart { a.start() }
+}
+
+pub fn App.pump(mut a: App) needs { std.sys.Fs, Access } {
+    a.queue.shared.now = a.now
+    let prefs = a.prefs.clone()
+    prefs.opts = a.opts()
+    if a.queue.pump(prefs) is .Some(done) { a.say(done, 0) }
+}
+
+fn App.start(mut a: App) needs { std.sys.Fs, Access } {
+    if a.prefs.out_custom {
+        try { std.sys.Fs.make_dir_all(a.prefs.out_dir)? } catch {
+            std.sys.IoError { kind, .. } => {
+                a.notice("Can't create the output folder", "${a.prefs.out_dir}: ${io_reason(kind)}")
+                return
+            }
+        }
+    }
+    a.save_settings()
+    a.flash = ""
+    a.queue.running = true
+    a.pump()
+}
+
+/// The first selected file, which the single-file actions work on.
+pub fn App.picked(a: App) -> Option<Job> { a.queue.jobs.find { j => a.selected.contains(j.id) } }
+
+fn App.click_row(mut a: App, id: u64, clicks: u32, mods: ui.Mods) {
+    if clicks >= 2 {
+        a.dialog = .Log { id }
+        return
+    }
+    if mods.ctrl || mods.cmd {
+        if !a.selected.insert(id) { let _ = a.selected.remove(id) }
+        a.anchor = id
+        return
+    }
+    let from = a.queue.find(a.anchor)
+    a.selected = Set.new()
+    if mods.shift && from is .Some(x) && a.queue.find(id) is .Some(y) {
+        for i in std.num.min(x, y)..=std.num.max(x, y) { a.selected.insert(a.queue.jobs[i].id) }
+        return
+    }
+    a.selected.insert(id)
+    a.anchor = id
+}
+
+/// Forgets selected files that are no longer listed.
+fn App.tidy_selection(mut a: App) {
+    let kept: Set<u64> = Set.new()
+    for j in a.queue.jobs {
+        if a.selected.contains(j.id) { kept.insert(j.id) }
+    }
+    a.selected = move kept
+}
+
+fn App.choose(mut a: App, owner: Owner, title: str, more: [str], folder: str) needs { std.sys.Fs } {
+    if a.picking { return }
+    a.picking = true
+    let argv: Vec<str> = []
+    add(mut argv, ["zenity", "--file-selection"])
+    option(mut argv, "--title", title)
+    add(mut argv, more)
+    if is_folder(folder) { option(mut argv, "--filename", if folder.ends_with("/") { folder } else { "$folder/" }) }
+    a.asks.push(.Pick { owner, argv })
+}
+
+/// What someone picked in a file dialog; nothing when it was cancelled.
+pub fn App.chosen(mut a: App, owner: Owner, paths: Vec<str>) needs { std.sys.Fs, Access } {
+    a.picking = false
+    if paths.is_empty() { return }
+    match owner {
+        .PickOutput => {
+            a.prefs.out_dir = paths[0].clone()
+            a.prefs.out_custom = true
+        }
+        .PickFiles | .PickFolder => {
+            let files = owner is .PickFiles
+            let last = if files { folder_of(paths[0]) } else { paths[0].clone() }
+            a.settings.set("last_dir", .Str { value: last })
+            a.settings.save()
+            a.add_paths(paths, files)
+        }
+        _ => {}
+    }
+}
+
+fn App.last_dir(a: App) -> str { a.settings.text("last_dir") ?? a.home.clone() }
+
+/// Asks before quitting while files are being encoded.
+fn App.close(mut a: App) needs { std.sys.Fs } {
+    let busy = a.queue.counts().active
+    if busy > 0 { a.dialog = .Quit { busy } } else { a.leave() }
+}
+
+fn App.leave(mut a: App) needs { std.sys.Fs } {
+    a.queue.stop()
+    a.save_settings()
+    a.quit = true
+}
+
+fn App.accept(mut a: App) needs { std.sys.Fs } {
+    let dialog = std.mem.replace(mut a.dialog, Dialog.None)
+    match dialog {
+        .SavePreset => {
+            let name = a.draft.trim().clone()
+            let current = if a.preset() is .Some(p) { p.name.clone() } else { "" }
+            if name.is_empty() {
+                a.dialog = .SavePreset
+            } else if is_builtin(name) {
+                a.notice("Choose another name", "“$name” is used by a built-in preset.")
+            } else if a.is_saved(name) && name != current {
+                a.dialog = .ReplacePreset { name }
+            } else {
+                a.save_preset(name)
+            }
+        }
+        .ReplacePreset { name } => a.save_preset(name)
+        .DeletePreset { name } => {
+            a.settings.delete_preset(name)
+            a.settings.save()
+        }
+        .Quit { .. } => a.leave()
+        _ => {}
+    }
+}
+
+
+pub fn App.update(mut a: App, move m: Msg) needs { std.sys.Fs, Access } {
+    // Anything but the clock closes an open list.
+    let menu = a.menu
+    if !(m is .Tick | .DropReady) { a.menu = .None }
+    match m {
+        .Tick => {
+            if a.flash_until > 0 && a.now >= a.flash_until {
+                a.flash = ""
+                a.flash_until = 0
+            }
+        }
+        .DropReady => { a.drop_ready = true }
+        .Toggle { menu: which } => { a.menu = if menu == which { .None } else { which } }
+        .PickPreset { ix } => {
+            // The first entry is "Custom", which changes nothing.
+            let presets = a.presets()
+            if ix > 0 && ix <= presets.len() { a.set_opts(presets[ix - 1].opts) }
+        }
+        .PickContainer { c } => a.set_container(c)
+        .PickCodec { c } => a.set_codec(c)
+        .Quality { value } => { a.prefs.opts.quality = std.f32.round(value).to_u64() }
+        .PickSpeed { speed } => { a.prefs.opts.speed = speed }
+        .PickHeight { height } => { a.prefs.opts.max_height = height }
+        .PickAudio { mode } => { a.prefs.opts.audio = mode }
+        .Subs => { a.prefs.opts.subs = !a.prefs.opts.subs }
+        .NoBigger => { a.prefs.opts.no_bigger = !a.prefs.opts.no_bigger }
+        .TwoPass => { a.prefs.opts.two_pass = !a.prefs.opts.two_pass }
+        .Parallel { n } => {
+            a.prefs.parallel = std.num.clamp(n, 1, 6)
+            a.pump()
+        }
+        .OutCustom { on } => { a.prefs.out_custom = on }
+        .OutDir { text } => { a.prefs.out_dir = text }
+        .Suffix { text } => { a.prefs.suffix = text }
+        .Autostart => { a.prefs.autostart = !a.prefs.autostart }
+        .Browse => a.choose(.PickOutput, "Output folder", ["--directory"], a.prefs.out_dir.clone())
+        .AddFiles => a.choose(
+            .PickFiles,
+            "Add videos",
+            ["--multiple", "--separator=\n", "--file-filter", file_dialog_filter(), "--file-filter", "All files | *"],
+            a.last_dir(),
+        )
+        .AddFolder => a.choose(.PickFolder, "Add folder of videos", ["--directory"], a.last_dir())
+        .Start => a.start()
+        .Stop => a.queue.stop()
+        .ClearFinished => {
+            a.queue.clear_finished()
+            a.tidy_selection()
+        }
+        .Row { id, clicks, mods } => a.click_row(id, clicks, mods)
+        .SelectAll => {
+            for j in a.queue.jobs { a.selected.insert(j.id) }
+        }
+        .Deselect => { a.selected = Set.new() }
+        .PlayOutput => {
+            if a.picked() is .Some(j) { a.asks.push(.Open { path: j.dst.clone() }) }
+        }
+        .OpenOutput => {
+            if a.picked() is .Some(j) { a.asks.push(.Open { path: folder_of(j.dst) }) }
+        }
+        .OpenSource => {
+            if a.picked() is .Some(j) { a.asks.push(.Open { path: folder_of(j.src) }) }
+        }
+        .ShowLog => {
+            if a.picked() is .Some(j) { a.dialog = .Log { id: j.id } }
+        }
+        .Requeue => {
+            a.queue.requeue(a.selected)
+            a.pump()
+        }
+        .CancelSelected => {
+            a.queue.cancel(a.selected)
+            a.pump()
+        }
+        .RemoveSelected => {
+            a.queue.remove(a.selected)
+            a.selected = Set.new()
+            a.pump()
+        }
+        .AskSavePreset => {
+            a.draft = if a.preset() is .Some(p) && a.is_saved(p.name) { p.name.clone() } else { "" }
+            a.dialog = .SavePreset
+        }
+        .AskDeletePreset => {
+            if a.preset() is .Some(p) && a.is_saved(p.name) { a.dialog = .DeletePreset { name: p.name.clone() } }
+        }
+        .PresetName { text } => { a.draft = text }
+        .Accept => a.accept()
+        .CloseDialog => { a.dialog = .None }
+        .Close => a.close()
+    }
+}
+
+/// The window's title, with how far along everything is.
+pub fn App.title(a: App) -> str {
+    if a.queue.progress() is .Some(p) { "${fmt_percent(p)} – $APP_NAME" } else { APP_NAME.clone() }
+}
+
+pub fn App.summary(a: App) -> str {
+    let c = a.queue.counts()
+    let s = "${c.total} ${if c.total == 1 { "file" } else { "files" }}   ·   ${c.queued} queued   ·   ${c.active} encoding   ·   ${c.done} done"
+    if c.failed > 0 { s.push("   ·   ${c.failed} failed") }
+    s
+}
+
+/// Dark when the desktop's GTK theme is. XFCE keeps its choice in its own file.
+pub fn detect_theme(config_dir: str) -> ui.tokens.Theme needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("GTK_THEME") is .Some(name) { return theme_named(name) }
+    for (file, key) in [
+        ("xfce4/xfconf/xfce-perchannel-xml/xsettings.xml", "\"ThemeName\""),
+        ("gtk-3.0/settings.ini", "gtk-application-prefer-dark-theme"),
+        ("gtk-3.0/settings.ini", "gtk-theme-name"),
+    ] {
+        let text = std.sys.Fs.read_text(std.path.join(config_dir, file)) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        for line in text.lines() {
+            if !line.contains(key) { continue }
+            let dark = line.contains("dark-theme=1") || line.contains("dark-theme=true")
+            if dark || theme_named(line.replace("prefer-dark-theme", "")) is .Dark { return .Dark }
+        }
+    }
+    .Light
+}
+
+fn theme_named(name: str) -> ui.tokens.Theme { if std.text.lower(name).contains("dark") { .Dark } else { .Light } }

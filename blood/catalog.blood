@@ -1,0 +1,291 @@
+/// What Cinch can make: containers, encoders, quality scales and the built-in presets.
+namespace cinch
+
+pub const APP_NAME: str = "Cinch"
+pub const VERSION: str = "1.1.0"
+
+@derive(Copy, Eq, Show)
+pub enum Container { Mp4, Mkv, Webm, Mov, Dvd }
+
+@derive(Copy, Eq, Show)
+pub enum Codec { H264Nvenc, HevcNvenc, Av1Nvenc, SvtAv1, Vp9, Mpeg2Ntsc, Mpeg2Pal, Remux }
+
+/// Where the video is encoded.
+@derive(Copy, Eq, Show)
+pub enum Kind { Nvenc, Cpu, Remux }
+
+/// `Multipass` is NVENC's own, inside one ffmpeg run; `Passes` is two ffmpeg runs.
+@derive(Copy, Eq, Show)
+pub enum TwoPass { No, Multipass, Passes }
+
+@derive(Copy, Eq, Show)
+pub enum Dvd { No, Ntsc, Pal }
+
+@derive(Copy, Eq, Show)
+pub enum AudioMode { Stereo, Keep, Copy, Off }
+
+/// The settings one encode runs with, and what a preset stores.
+@derive(Copy, Eq, Show)
+pub struct Opts {
+    pub container: Container = .Mp4
+    pub vcodec: Codec = .H264Nvenc
+    pub quality: u64 = 23
+    /// 0 (fastest) to 4 (slowest).
+    pub speed: u64 = 2
+    /// Limit on the short side of the picture; 0 keeps the original size.
+    pub max_height: u64 = 0
+    pub audio: AudioMode = .Stereo
+    pub subs: bool = true
+    pub no_bigger: bool = true
+    pub two_pass: bool = false
+}
+
+pub struct ContainerSpec {
+    pub id: str
+    pub label: str
+    /// ffmpeg's muxer name.
+    pub fmt: str
+    pub ext: str
+    /// Codec used when audio has to be re-encoded.
+    pub audio: str
+}
+
+/// `q` is the default quality; `qmin`, `qmax` and `qstep` are its scale.
+pub struct CodecSpec {
+    /// The name in settings files; also ffmpeg's encoder name, except for MPEG-2 and remuxing.
+    pub id: str
+    pub label: str
+    pub kind: Kind
+    pub q: u64
+    pub qmin: u64 = 0
+    pub qmax: u64
+    pub qstep: u64 = 1
+    pub ten_bit: bool = false
+    pub two_pass: TwoPass = .No
+    pub dvd: Dvd = .No
+}
+
+pub const CONTAINERS: [Container; 5] = [.Mp4, .Mkv, .Webm, .Mov, .Dvd]
+pub const CODECS: [Codec; 8] = [.H264Nvenc, .HevcNvenc, .Av1Nvenc, .SvtAv1, .Vp9, .Mpeg2Ntsc, .Mpeg2Pal, .Remux]
+pub const AUDIO_MODES: [AudioMode; 4] = [.Stereo, .Keep, .Copy, .Off]
+pub const SPEEDS: [str; 5] = ["Fastest", "Fast", "Balanced", "Slow", "Slowest"]
+pub const HEIGHTS: [u64; 6] = [0, 2160, 1440, 1080, 720, 480]
+pub const HEIGHT_LABELS: [str; 6] = ["Keep original", "2160p (4K)", "1440p", "1080p", "720p", "480p"]
+
+const VIDEO_EXTS: [str; 26] = [
+    "mp4", "m4v", "mkv", "mov", "avi", "wmv", "flv", "webm", "mpg", "mpeg",
+    "m2ts", "mts", "ts", "vob", "3gp", "3g2", "ogv", "divx", "xvid", "asf",
+    "rm", "rmvb", "f4v", "dv", "mxf", "y4m",
+]
+
+const TEXT_SUBS: [str; 7] = ["subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"]
+
+const DVD_HINT: str = "Video bitrate, kbit/s. 6000 ≈ 1 h 35 min per 4.7 GB disc, 4500 ≈ 2 h 5 min, 3500 ≈ 2 h 35 min."
+
+pub fn one_of(s: str, names: [str]) -> bool {
+    for n in names {
+        if n == s { return true }
+    }
+    false
+}
+
+pub fn Container.spec(c: Container) -> ContainerSpec {
+    match c {
+        .Mp4 => ContainerSpec { id: "mp4", label: "MP4", fmt: "mp4", ext: ".mp4", audio: "aac" }
+        .Mkv => ContainerSpec { id: "mkv", label: "MKV", fmt: "matroska", ext: ".mkv", audio: "aac" }
+        .Webm => ContainerSpec { id: "webm", label: "WebM", fmt: "webm", ext: ".webm", audio: "libopus" }
+        .Mov => ContainerSpec { id: "mov", label: "MOV", fmt: "mov", ext: ".mov", audio: "aac" }
+        .Dvd => ContainerSpec { id: "dvd", label: "DVD (MPEG-2 .mpg)", fmt: "dvd", ext: ".mpg", audio: "ac3" }
+    }
+}
+
+/// Whether audio in `codec` can go into the container untouched.
+pub fn Container.copies_audio(c: Container, codec: str) -> bool {
+    match c {
+        .Mp4 => one_of(codec, ["aac", "mp3", "ac3", "eac3", "alac", "opus", "flac"])
+        .Mkv => true
+        .Webm => one_of(codec, ["opus", "vorbis"])
+        .Mov => one_of(codec, ["aac", "mp3", "alac", "ac3", "pcm_s16le", "pcm_s24le"])
+        .Dvd => codec == "ac3"
+    }
+}
+
+/// Whether video in `codec` can go into the container without re-encoding.
+pub fn Container.copies_video(c: Container, codec: str) -> bool {
+    match c {
+        .Mp4 => one_of(codec, ["h264", "hevc", "av1", "vp9", "mpeg4", "mpeg2video"])
+        .Mkv => true
+        .Webm => one_of(codec, ["vp8", "vp9", "av1"])
+        .Mov => one_of(codec, ["h264", "hevc", "prores", "mpeg4", "mjpeg"])
+        .Dvd => codec == "mpeg2video"
+    }
+}
+
+/// Whether the encoder's output can go into the container.
+pub fn Container.takes(c: Container, codec: Codec) -> bool {
+    match codec {
+        .H264Nvenc | .HevcNvenc => c is .Mp4 | .Mkv | .Mov
+        .Av1Nvenc | .SvtAv1 | .Vp9 => c is .Mp4 | .Mkv | .Webm
+        .Mpeg2Ntsc | .Mpeg2Pal => c is .Dvd
+        .Remux => true
+    }
+}
+
+pub fn Codec.spec(c: Codec) -> CodecSpec {
+    match c {
+        .H264Nvenc => CodecSpec {
+            id: "h264_nvenc", label: "H.264 · NVIDIA GPU", kind: .Nvenc, q: 23, qmax: 51, two_pass: .Multipass
+        }
+        .HevcNvenc => CodecSpec {
+            id: "hevc_nvenc", label: "HEVC / H.265 · NVIDIA GPU", kind: .Nvenc, q: 26, qmax: 51
+            ten_bit: true, two_pass: .Multipass
+        }
+        .Av1Nvenc => CodecSpec {
+            id: "av1_nvenc", label: "AV1 · NVIDIA GPU", kind: .Nvenc, q: 30, qmax: 51
+            ten_bit: true, two_pass: .Multipass
+        }
+        .SvtAv1 => CodecSpec {
+            id: "libsvtav1", label: "AV1 · CPU (SVT-AV1)", kind: .Cpu, q: 32, qmax: 63, ten_bit: true
+        }
+        .Vp9 => CodecSpec {
+            id: "libvpx-vp9", label: "VP9 · CPU (libvpx)", kind: .Cpu, q: 33, qmax: 63, two_pass: .Passes
+        }
+        .Mpeg2Ntsc => CodecSpec {
+            id: "mpeg2_ntsc", label: "MPEG-2 · DVD NTSC (720×480, 29.97 fps)", kind: .Cpu
+            q: 6000, qmin: 2000, qmax: 8000, qstep: 100, two_pass: .Passes, dvd: .Ntsc
+        }
+        .Mpeg2Pal => CodecSpec {
+            id: "mpeg2_pal", label: "MPEG-2 · DVD PAL (720×576, 25 fps)", kind: .Cpu
+            q: 6000, qmin: 2000, qmax: 8000, qstep: 100, two_pass: .Passes, dvd: .Pal
+        }
+        .Remux => CodecSpec {
+            id: "copy", label: "Copy video – no re-encode (remux)", kind: .Remux, q: 0, qmax: 0
+        }
+    }
+}
+
+pub fn Codec.quality_hint(c: Codec) -> str {
+    match c {
+        .H264Nvenc | .HevcNvenc | .Av1Nvenc =>
+            "CQ: lower = better & bigger. ~19–23 near-transparent, 26–30 smaller."
+        .SvtAv1 => "CRF: lower = better & bigger. ~24–30 high quality, 32–38 smaller."
+        .Vp9 => "CRF: lower = better & bigger. ~28–33 high quality, 35–40 smaller."
+        .Mpeg2Ntsc | .Mpeg2Pal => DVD_HINT
+        .Remux => "Not used when remuxing – video is copied as-is."
+    }
+}
+
+/// The encoder's own name for a speed from 0 to 4. MPEG-2 has none: its effort is the number.
+pub fn Codec.speed_arg(c: Codec, speed: u64) -> str {
+    let names: [str; 5] = match c {
+        .H264Nvenc | .HevcNvenc | .Av1Nvenc => ["p1", "p3", "p5", "p6", "p7"]
+        .SvtAv1 => ["12", "10", "8", "6", "4"]
+        .Vp9 => ["5", "4", "3", "2", "1"]
+        .Mpeg2Ntsc | .Mpeg2Pal | .Remux => ["0", "1", "2", "3", "4"]
+    }
+    names[std.num.min(speed, 4)].clone()
+}
+
+pub fn AudioMode.id(a: AudioMode) -> str {
+    match a {
+        .Stereo => "stereo"
+        .Keep => "keep"
+        .Copy => "copy"
+        .Off => "none"
+    }
+}
+
+pub fn AudioMode.label(a: AudioMode) -> str {
+    match a {
+        .Stereo => "Stereo (AAC; Opus for WebM) – most compatible"
+        .Keep => "Re-encode, keep channel layout"
+        .Copy => "Copy original audio when possible"
+        .Off => "No audio"
+    }
+}
+
+pub fn container_of(id: str) -> Option<Container> {
+    for c in CONTAINERS {
+        if c.spec().id == id { return .Some(c) }
+    }
+    .None
+}
+
+pub fn codec_of(id: str) -> Option<Codec> {
+    for c in CODECS {
+        if c.spec().id == id { return .Some(c) }
+    }
+    .None
+}
+
+pub fn audio_of(id: str) -> Option<AudioMode> {
+    for a in AUDIO_MODES {
+        if a.id() == id { return .Some(a) }
+    }
+    .None
+}
+
+pub struct Preset {
+    pub name: str
+    pub opts: Opts
+}
+
+fn preset(name: str, opts: Opts) -> Preset { Preset { name: name.clone(), opts } }
+
+pub fn builtin_presets() -> Vec<Preset> {
+    let dvd = Opts {
+        container: .Dvd, vcodec: .Mpeg2Ntsc, quality: 6000, speed: 3
+        audio: .Keep, subs: false, no_bigger: false, two_pass: true
+    }
+    let remux = Opts { container: .Mkv, vcodec: .Remux, quality: 0, audio: .Copy, no_bigger: false }
+    [
+        preset("MP4 · H.264 – plays everywhere", Opts {}),
+        preset("MP4 · HEVC – about half the size", Opts { vcodec: .HevcNvenc, quality: 26 }),
+        preset("MP4 · AV1 – small, GPU", Opts { vcodec: .Av1Nvenc, quality: 30 }),
+        preset("MP4 · 720p – small for sharing", Opts { quality: 26, max_height: 720, subs: false }),
+        preset("MKV · HEVC – keeps all audio & subtitles", Opts {
+            container: .Mkv, vcodec: .HevcNvenc, quality: 24, speed: 3, audio: .Copy
+        }),
+        preset("WebM · AV1 – smallest files (CPU)", Opts { container: .Webm, vcodec: .SvtAv1, quality: 32 }),
+        preset("MKV · AV1 – archive, keeps everything (CPU)", Opts {
+            container: .Mkv, vcodec: .SvtAv1, quality: 28, speed: 3, audio: .Copy
+        }),
+        preset("WebM · VP9 – for web browsers (CPU)", Opts { container: .Webm, vcodec: .Vp9, quality: 33 }),
+        preset("DVD · NTSC – for DVD players (US, Japan…)", dvd),
+        preset("DVD · PAL – for DVD players (Europe, Australia…)", Opts { vcodec: .Mpeg2Pal, ..dvd }),
+        preset("Remux to MKV – no re-encode, instant", remux),
+        preset("Remux to MP4 – no re-encode, instant", Opts { container: .Mp4, ..remux }),
+    ]
+}
+
+/// The settings with everything that makes no difference to the output set to one value, so two
+/// ways of asking for the same encode compare equal.
+pub fn Opts.canonical(o: Opts) -> Opts {
+    let spec = o.vcodec.spec()
+    let c = o
+    if spec.two_pass is .No { c.two_pass = false }
+    if !(spec.dvd is .No) { c.max_height = 0 }
+    if spec.kind is .Remux {
+        c.quality = 0
+        c.speed = 0
+        c.max_height = 0
+        c.no_bigger = false
+    }
+    c
+}
+
+/// Whether `path` ends in a video file's extension.
+pub fn is_video_name(path: str) -> bool {
+    let .Some(ext) = std.path.extension_view(path) else { return false }
+    for known in VIDEO_EXTS {
+        if ext.eq_ignore_ascii_case(known) { return true }
+    }
+    false
+}
+
+/// The "Videos" entry of a file dialog, in zenity's form.
+pub fn file_dialog_filter() -> str {
+    let s = "Videos |"
+    for x in VIDEO_EXTS { s.push(" *.$x *.${std.text.upper(x)}") }
+    s
+}

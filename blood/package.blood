@@ -1,0 +1,16 @@
+/// Cinch: drag-and-drop batch video encoder, drawn with Blood UI.
+Package {
+    name: "cinch"
+    version: "1.1.0"
+    entry: "cinch.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    // libxcb, for files dropped on the window (drop.blood).
+    ffi: Ffi {
+        symbols: ["xcb_*", "free", "unsetenv", "access"]
+        linux: Link { libs: ["xcb"] }
+    }
+}

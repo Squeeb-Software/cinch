@@ -1,0 +1,28 @@
+#!/bin/sh
+# C compiler wrapper for building this package on Linux: BLOOD_CC="$PWD/linux-cc" blood build
+#
+# Blood compiles fetched packages with -fno-gnu-inline-asm, but `ui` names its system libraries
+# with inline assembly (https://github.com/anomalyco/blood/issues/229). Undefining __ELF__ picks
+# the header's assembly-free branch, so that check stays on, and the libraries are named here.
+#
+# wgpu-native v29 has to be in /usr/local: Blood refuses headers from a home folder here.
+step=link
+for a in "$@"; do
+    case "$a" in
+        -fno-gnu-inline-asm) step=package ;;
+        -c | -E | -S | --version | -v | -print-*) [ "$step" = link ] && step=other ;;
+        --) break ;;
+    esac
+done
+
+# Options go first: Blood ends its arguments with `-- FILE`.
+case "$step" in
+    package)
+        set -- -U__ELF__ "$@"
+        ;;
+    link)
+        [ -e /usr/local/lib/libwgpu_native.so ] && set -- -L/usr/local/lib -lwgpu_native "$@"
+        set -- -lwayland-client -lxkbcommon -lxcb -lharfbuzz -lfontconfig -lfreetype "$@"
+        ;;
+esac
+exec clang "$@"

@@ -1,0 +1,314 @@
+/// Turns a source and its settings into ffmpeg arguments.
+namespace cinch
+
+/// How a file is decoded and scaled. Each is tried in turn until one succeeds.
+@derive(Copy, Eq, Show)
+pub enum Strategy {
+    /// Decode and scale on the GPU (NVENC only; fastest).
+    Gpu
+    /// GPU decoding where possible, CPU filters.
+    Hybrid
+    /// CPU decoding and filters: handles anything ffmpeg can read.
+    Cpu
+}
+
+pub fn Strategy.id(s: Strategy) -> str {
+    match s {
+        .Gpu => "gpu"
+        .Hybrid => "hyb"
+        .Cpu => "cpu"
+    }
+}
+
+pub fn Strategy.uses_gpu_decode(s: Strategy) -> bool { s is .Gpu | .Hybrid }
+
+/// Which run of an encode this is. `First` only analyses the video, for `Second` to use.
+@derive(Copy, Eq, Show)
+pub enum Pass { Single, First, Second }
+
+/// One audio track's output. `bitrate` is 0 when the track is copied; `estimate` is always set.
+struct AudioPlan {
+    codec: str
+    bitrate: u64
+    estimate: f64
+}
+
+struct SubPlan {
+    index: u64
+    codec: str
+}
+
+fn audio_plan(info: MediaInfo, opts: Opts) -> Vec<AudioPlan> {
+    let plan: Vec<AudioPlan> = []
+    if opts.audio is .Off { return plan }
+    let target = opts.container.spec().audio
+    let opus = target == "libopus"
+    let stereo = opts.audio is .Stereo
+    for a in info.audio {
+        if opts.audio is .Copy && opts.container.copies_audio(a.codec) {
+            plan.push(AudioPlan { codec: "copy", bitrate: 0, estimate: a.bps ?? 160_000.0 })
+            continue
+        }
+        let bitrate: u64 = if target == "ac3" {
+            // DVD: AC-3 at most 5.1, 448 kbit/s.
+            if stereo || a.channels <= 2 { 192_000 } else { 448_000 }
+        } else if stereo {
+            if opus { 128_000 } else { 192_000 }
+        } else if opus {
+            std.num.clamp(48 * a.channels, 96, 510) * 1000
+        } else {
+            std.num.clamp(64 * a.channels, 96, 512) * 1000
+        }
+        plan.push(AudioPlan { codec: target.clone(), bitrate, estimate: bitrate.to_f64() })
+    }
+    plan
+}
+
+fn subtitle_plan(info: MediaInfo, opts: Opts) -> Vec<SubPlan> {
+    let plan: Vec<SubPlan> = []
+    if !opts.subs || opts.container is .Dvd { return plan }
+    for i in 0..info.sub_codecs.len() {
+        let c: view str = info.sub_codecs[i]
+        if opts.container is .Mkv {
+            plan.push(SubPlan { index: i, codec: if c == "mov_text" { "srt" } else { "copy" } })
+        } else if one_of(c, TEXT_SUBS) {
+            // Picture subtitles (DVD, Blu-ray) can't go in MP4, MOV or WebM.
+            plan.push(SubPlan { index: i, codec: if opts.container is .Webm { "webvtt" } else { "mov_text" } })
+        }
+    }
+    plan
+}
+
+/// The highest video bitrate (bits/s) that keeps the output no bigger than the source.
+pub fn video_bitrate_cap(info: MediaInfo, opts: Opts) -> Option<u64> {
+    if !opts.no_bigger || opts.vcodec is .Remux { return .None }
+    let .Some(total) = info.total_bps else { return .None }
+    let audio: f64 = 0.0
+    for a in audio_plan(info, opts) { audio += a.estimate }
+    // About 3% of headroom for container overhead and bitrate overshoot.
+    .Some(std.f64.max(150_000.0, total * 0.97 - audio).to_u64())
+}
+
+/// Why this file can't be made with these settings, if it can't.
+pub fn incompatibility(info: MediaInfo, opts: Opts) -> Option<str> {
+    if !(opts.vcodec is .Remux) || opts.container.copies_video(info.vcodec) { return .None }
+    let label = opts.container.spec().label
+    .Some("Can't remux ${info.vcodec} video into $label – use MKV or a re-encoding preset")
+}
+
+/// Whether these settings take two separate ffmpeg runs.
+pub fn Opts.uses_passes(o: Opts) -> bool { o.two_pass && o.vcodec.spec().two_pass is .Passes }
+
+/// The ways to try encoding a file, best first. `no_hw_decode` holds the codecs this GPU has
+/// already failed to decode.
+pub fn strategies_for(info: MediaInfo, opts: Opts, no_hw_decode: Vec<str>) -> Vec<Strategy> {
+    let kind = opts.vcodec.spec().kind
+    if kind is .Remux || no_hw_decode.contains(info.vcodec) { return [.Cpu] }
+    // Rotated phone videos need the CPU's autorotation.
+    if kind is .Cpu || info.rotation != 0 { return [.Hybrid, .Cpu] }
+    [.Gpu, .Hybrid, .Cpu]
+}
+
+/// A note for the status column on how the file is being encoded.
+pub fn Strategy.label(s: Strategy, codec: Codec) -> str {
+    match codec.spec().kind {
+        .Remux => " (remux)"
+        .Cpu => if s is .Hybrid { " (GPU decode, CPU encode)" } else { " (CPU)" }
+        .Nvenc => match s {
+            .Gpu => " (GPU)"
+            .Hybrid => " (GPU+CPU)"
+            .Cpu => " (CPU decode)"
+        }
+    }
+}
+
+/// Fits any picture into a DVD frame: square pixels first, then black bars up to a 16:9 or 4:3
+/// canvas, then the squeeze to the DVD frame size.
+fn dvd_filter(info: MediaInfo, dvd: Dvd) -> str {
+    let w: u64 = if info.width == 0 { 16 } else { info.width }
+    let h: u64 = if info.height == 0 { 9 } else { info.height }
+    if std.i64.abs(info.rotation) % 180 == 90 {
+        let across = w
+        w = h
+        h = across
+    }
+    // Halfway between 4:3 (1.33) and 16:9 (1.78).
+    let wide = w.to_f64() * info.pixel_aspect / h.to_f64() > 1.55
+    let cw: u64 = if wide { 1024 } else { 768 }
+    let frame_h: u64 = if dvd is .Ntsc { 480 } else { 576 }
+    let aspect = if wide { "16/9" } else { "4/3" }
+    let s = "scale=w='trunc(iw*sar/2)*2':h=ih,setsar=1,"
+    s.push("scale=$cw:576:force_original_aspect_ratio=decrease:flags=lanczos,")
+    s.push("pad=$cw:576:(ow-iw)/2:(oh-ih)/2,")
+    s.push("scale=720:$frame_h:flags=lanczos,setdar=$aspect,format=yuv420p")
+    s
+}
+
+fn add(mut args: Vec<str>, more: [str]) {
+    for m in more { args.push(m.clone()) }
+}
+
+fn option(mut args: Vec<str>, flag: str, value: str) {
+    args.push(flag.clone())
+    args.push(value.clone())
+}
+
+fn video_filter(info: MediaInfo, opts: Opts, strategy: Strategy, pix: str) -> str {
+    let dvd = opts.vcodec.spec().dvd
+    if !(dvd is .No) { return dvd_filter(info, dvd) }
+    // The limit is on the short side, so portrait videos work too.
+    let max = opts.max_height
+    let scale = max > 0 && std.num.min(info.width, info.height) > max
+    if strategy is .Gpu {
+        if !scale { return "scale_cuda=format=$pix" }
+        let dims = if info.width >= info.height { "w=-2:h=$max" } else { "w=$max:h=-2" }
+        return "scale_cuda=$dims:interp_algo=lanczos:format=$pix"
+    }
+    if !scale { return "scale=w=trunc(iw/2)*2:h=trunc(ih/2)*2,format=$pix" }
+    // Runs after autorotation, so the orientation comes from the frame itself.
+    let s = "scale=w='if(gte(iw,ih),-2,trunc(min(iw,$max)/2)*2)'"
+    s.push(":h='if(gte(iw,ih),trunc(min(ih,$max)/2)*2,-2)':flags=lanczos,format=$pix")
+    s
+}
+
+fn add_encoder(mut args: Vec<str>, info: MediaInfo, opts: Opts, ten_bit: bool) {
+    let vc = opts.vcodec
+    let name = vc.spec().id
+    let q = "${opts.quality}"
+    let speed = vc.speed_arg(opts.speed)
+    let cap = video_bitrate_cap(info, opts)
+    match vc {
+        .H264Nvenc | .HevcNvenc | .Av1Nvenc => {
+            add(mut args, ["-c:v", name, "-preset", speed, "-tune", "hq", "-rc", "vbr", "-cq", q])
+            add(mut args, ["-b:v", "0", "-spatial-aq", "1", "-rc-lookahead", "32"])
+            // NVENC's two-pass: a full-resolution first pass inside the same encode.
+            if opts.two_pass { add(mut args, ["-multipass", "fullres"]) }
+            if !(vc is .Av1Nvenc) {
+                add(mut args, ["-temporal-aq", "1", "-bf", "3", "-b_ref_mode", "middle"])
+            }
+            // Quality still decides the bitrate; this only stops it going over the source's.
+            if cap is .Some(c) { add(mut args, ["-maxrate", "$c", "-bufsize", "${c * 2}"]) }
+            if vc is .H264Nvenc {
+                add(mut args, ["-profile:v", "high"])
+            } else if vc is .HevcNvenc && ten_bit {
+                add(mut args, ["-profile:v", "main10"])
+            }
+        }
+        .SvtAv1 => {
+            add(mut args, ["-c:v", name, "-preset", speed, "-crf", q, "-g", "240"])
+            if cap is .Some(c) { add(mut args, ["-maxrate", "$c", "-bufsize", "${c * 2}"]) }
+        }
+        .Vp9 => {
+            // With -b:v set, libvpx treats the bitrate as a ceiling on the CRF encode.
+            add(mut args, ["-c:v", name, "-deadline", "good", "-cpu-used", speed, "-row-mt", "1"])
+            add(mut args, ["-tile-columns", "2", "-auto-alt-ref", "1", "-lag-in-frames", "25"])
+            add(mut args, ["-crf", q, "-b:v", "${cap ?? 0}"])
+        }
+        .Mpeg2Ntsc | .Mpeg2Pal => {
+            // -target sets the DVD-Video essentials: MPEG-2 MP@ML, frame size and rate, GOP
+            // length, the 9.8 Mbit/s mux limit and the VOB-compatible program stream.
+            let kbps = opts.quality
+            if cap is .Some(c) { kbps = std.num.max(1500, std.num.min(kbps, c / 1000)) }
+            let target = if vc is .Mpeg2Ntsc { "ntsc-dvd" } else { "pal-dvd" }
+            add(mut args, ["-target", target, "-c:v", "mpeg2video", "-b:v", "${kbps}k"])
+            add(mut args, ["-maxrate", "9000k", "-minrate", "0", "-bufsize", "1835k", "-dc", "10"])
+            // How hard the encoder searches.
+            if opts.speed >= 1 { add(mut args, ["-mbd", "rd"]) }
+            if opts.speed >= 2 { add(mut args, ["-trellis", "1", "-cmp", "2", "-subcmp", "2"]) }
+            if opts.speed >= 3 { add(mut args, ["-mpv_flags", "+mv0", "-last_pred", "2"]) }
+            if opts.speed >= 4 { add(mut args, ["-precmp", "2", "-dia_size", "2", "-pre_dia_size", "2"]) }
+        }
+        .Remux => {}
+    }
+}
+
+/// The ffmpeg arguments for one attempt at a file. `passlog` is where a two-pass encode keeps
+/// its statistics.
+pub fn ffmpeg_args(
+    src: str,
+    dst: str,
+    info: MediaInfo,
+    opts: Opts,
+    strategy: Strategy,
+    pass: Pass,
+    passlog: str,
+) -> Vec<str> {
+    let spec = opts.vcodec.spec()
+    let container = opts.container
+    let ten_bit = spec.ten_bit && (info.pix_fmt.contains("10") || info.pix_fmt.contains("12"))
+    let first = pass is .First
+
+    let args: Vec<str> = []
+    add(mut args, ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-nostats"])
+    match strategy {
+        .Gpu => add(mut args, ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"])
+        .Hybrid => add(mut args, ["-hwaccel", "cuda"])
+        .Cpu => {}
+    }
+    // Without this, a GPU that can't decode the source (AV1 on an RTX 20xx, say) makes ffmpeg
+    // reject every frame and never exit.
+    if strategy.uses_gpu_decode() { add(mut args, ["-xerror"]) }
+    option(mut args, "-i", src)
+    option(mut args, "-map", "0:V:0")
+    if !(opts.audio is .Off) && !first { add(mut args, ["-map", "0:a?"]) }
+    let subs = if first { [] } else { subtitle_plan(info, opts) }
+    for s in subs { add(mut args, ["-map", "0:s:${s.index}"]) }
+    let attachments = container is .Mkv && opts.subs && info.has_attachments && !first
+    // Fonts for styled (ASS) subtitles.
+    if attachments { add(mut args, ["-map", "0:t?"]) }
+
+    if spec.kind is .Remux {
+        add(mut args, ["-c:v", "copy"])
+    } else {
+        let pix = if !ten_bit { "yuv420p" } else if spec.kind is .Nvenc { "p010le" } else { "yuv420p10le" }
+        add(mut args, ["-vf", video_filter(info, opts, strategy, pix)])
+        add_encoder(mut args, info, opts, ten_bit)
+        match pass {
+            .Single => {}
+            .First => {
+                add(mut args, ["-pass", "1"])
+                option(mut args, "-passlogfile", passlog)
+            }
+            .Second => {
+                add(mut args, ["-pass", "2"])
+                option(mut args, "-passlogfile", passlog)
+            }
+        }
+        // Apple devices need this tag to play HEVC.
+        if opts.vcodec is .HevcNvenc && container is .Mp4 | .Mov { add(mut args, ["-tag:v", "hvc1"]) }
+    }
+    if first {
+        add(mut args, ["-an", "-sn", "-dn", "-f", "null", "/dev/null"])
+        return args
+    }
+
+    let stereo = opts.audio is .Stereo
+    let audio = audio_plan(info, opts)
+    for i in 0..audio.len() {
+        let codec = audio[i].codec.clone()
+        option(mut args, "-c:a:$i", codec)
+        if codec == "ac3" {
+            // DVD audio is always 48 kHz, and AC-3 tops out at 5.1.
+            add(mut args, ["-ar:a:$i", "48000"])
+            if !stereo && info.audio[i].channels > 6 { add(mut args, ["-ac:a:$i", "6"]) }
+        }
+        if audio[i].bitrate > 0 {
+            add(mut args, ["-b:a:$i", "${audio[i].bitrate}"])
+            // libopus rejects some layouts, such as "5.1(side)", unless they're normalised.
+            if codec == "libopus" && !stereo {
+                add(mut args, ["-filter:a:$i", "aformat=channel_layouts=7.1|5.1|stereo|mono"])
+            }
+        }
+    }
+    if stereo && info.audio.len() > 0 { add(mut args, ["-ac", "2"]) }
+
+    for j in 0..subs.len() { option(mut args, "-c:s:$j", subs[j].codec) }
+    if subs.is_empty() { add(mut args, ["-sn"]) }
+    if attachments { add(mut args, ["-c:t", "copy"]) }
+    add(mut args, ["-dn", "-map_metadata", "0"])
+    if !(container is .Dvd) { add(mut args, ["-map_chapters", "0"]) }
+    if container is .Mp4 | .Mov { add(mut args, ["-movflags", "+faststart"]) }
+    option(mut args, "-f", container.spec().fmt)
+    args.push(dst.clone())
+    args
+}

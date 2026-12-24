@@ -1,0 +1,153 @@
+/// Child processes that run beside the window. Nothing here blocks: the window's timer calls
+/// `Procs.poll`, which hands back whatever the children have printed since the last call.
+namespace cinch
+
+/// Who a child process is working for.
+@derive(Copy, Eq, Show)
+pub enum Owner {
+    Job { id: u64 }
+    GpuUsage
+    PickFiles
+    PickFolder
+    PickOutput
+}
+
+/// `Exit` comes last, once everything the child printed has been delivered. `code` is -1 when a
+/// signal ended it.
+pub enum ProcNews {
+    Out { bytes: Vec<u8> }
+    Err { bytes: Vec<u8> }
+    Exit { code: i64 }
+}
+
+pub struct ProcEvent {
+    pub owner: Owner
+    pub news: ProcNews
+}
+
+struct Running {
+    owner: Owner
+    child: std.sys.IoChild
+    out_open: bool = true
+    err_open: bool = true
+}
+
+/// The children that are running. Close it to kill them all.
+pub linear struct Procs { priv items: Vec<Running> }
+
+pub fn Procs.new() -> Procs { Procs { items: Vec.new_linear() } }
+
+pub fn Procs.is_empty(p: Procs) -> bool { p.items.len() == 0 }
+
+fn Procs.find(p: Procs, owner: Owner) -> Option<u64> {
+    for i in 0..p.items.len() {
+        if p.items[i].owner == owner { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Procs.has(p: Procs, owner: Owner) -> bool { p.find(owner) is .Some(_) }
+
+/// Starts `argv[0]`, looked up on `PATH`.
+pub fn Procs.start(mut p: Procs, owner: Owner, argv: [str])
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        own_group: false
+        ..std.sys.SpawnOptions.piped()
+    })?
+    p.items.push_linear(Running { owner, child })
+}
+
+/// Kills the owner's child, if it has one. Nothing more is heard from it.
+pub fn Procs.kill(mut p: Procs, owner: Owner) needs { std.sys.Process } {
+    if p.find(owner) is .Some(i) {
+        let gone = p.items.swap_remove(i) catch { std.NotFound {} => return }
+        let Running { child, .. } = move gone
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+pub fn Procs.close(move p: Procs) needs { std.sys.Process } {
+    let Procs { items } = move p
+    items.drain_with { move r =>
+        let Running { child, .. } = move r
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Reads what is waiting on one pipe. Returns whether the pipe is still open.
+fn read_waiting(mut child: std.sys.IoChild, from_stdout: bool, mut into: std.bytes.Bytes) -> bool {
+    loop {
+        let n = try {
+            if from_stdout { child.read_stdout_within(mut into, 0)? } else { child.read_stderr_within(mut into, 0)? }
+        } catch {
+            std.sys.IoError { kind, .. } => return kind is .TimedOut | .WouldBlock
+        }
+        if n == 0 { return false }
+    }
+}
+
+/// Everything that has happened since the last call.
+pub fn Procs.poll(mut p: Procs) -> Vec<ProcEvent> needs { std.sys.Process } {
+    let events: Vec<ProcEvent> = []
+    let i: u64 = 0
+    while i < p.items.len() {
+        let owner = p.items[i].owner
+        if p.items[i].out_open {
+            let got = std.bytes.Bytes.new()
+            p.items[i].out_open = read_waiting(mut p.items[i].child, true, mut got)
+            if !got.is_empty() { events.push(ProcEvent { owner, news: .Out { bytes: got.into_vec() } }) }
+        }
+        if p.items[i].err_open {
+            let got = std.bytes.Bytes.new()
+            p.items[i].err_open = read_waiting(mut p.items[i].child, false, mut got)
+            if !got.is_empty() { events.push(ProcEvent { owner, news: .Err { bytes: got.into_vec() } }) }
+        }
+        if p.items[i].out_open || p.items[i].err_open {
+            i += 1
+            continue
+        }
+        let exit = p.items[i].child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        let .Some(status) = exit else {
+            i += 1
+            continue
+        }
+        let code: i64 = if status is .Code(c) { c.to_i64() } else { 0 - 1 }
+        p.kill(owner)
+        events.push(ProcEvent { owner, news: .Exit { code } })
+    }
+    events
+}
+
+/// Runs a command to the end and returns its exit code with everything it printed.
+pub fn run_briefly(argv: [str], seconds: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Starts a program that should outlive Cinch, such as a video player.
+pub fn launch(argv: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    })?
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: back, error } = move e
+            std.sys.IoChild.abort(move back)
+            fail error
+        }
+    }
+}

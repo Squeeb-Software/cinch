@@ -1,0 +1,297 @@
+/// Files dragged from a file manager. Blood UI has no file drops yet, so this speaks the X11
+/// drag-and-drop protocol (XDND, version 5) on a connection of its own. It puts `XdndProxy` on the
+/// app's window, which tells whoever is dragging to send their messages to a hidden window here.
+namespace cinch
+
+/// The value of a property that holds a single number.
+@repr(C)
+@derive(Copy)
+struct Number { value: u32 }
+
+/// An `xcb_client_message_event_t` carrying five numbers.
+@repr(C)
+@derive(Copy)
+struct ClientMessage {
+    type_code: u8 = 33
+    format: u8 = 32
+    sequence: u16 = 0
+    window: u32
+    kind: u32
+    l0: u32
+    l1: u32
+    l2: u32
+    l3: u32 = 0
+    l4: u32
+}
+
+/// Pointers cross as plain addresses, because Blood's own pointer type may not be null. xcb's
+/// request cookies are structs of one `unsigned int`, passed exactly like a `u32`.
+extern service Xcb {
+    fn connect(name: u64, screen: u64) -> u64 = "xcb_connect"
+    fn has_error(c: u64) -> i32 = "xcb_connection_has_error"
+    fn disconnect(c: u64) = "xcb_disconnect"
+    fn descriptor(c: u64) -> i32 = "xcb_get_file_descriptor"
+    fn setup(c: u64) -> u64 = "xcb_get_setup"
+    fn new_id(c: u64) -> u32 = "xcb_generate_id"
+    fn flush(c: u64) -> i32 = "xcb_flush"
+    fn poll(c: u64) -> u64 = "xcb_poll_for_event"
+    fn create_window(
+        c: u64,
+        depth: u8,
+        window: u32,
+        parent: u32,
+        x: i16,
+        y: i16,
+        w: u16,
+        h: u16,
+        border: u16,
+        class: u16,
+        visual: u32,
+        mask: u32,
+        values: u64,
+    ) -> u32 = "xcb_create_window"
+    fn intern(c: u64, only_existing: u8, len: u16, name: std.ffi.CStr) -> u32 = "xcb_intern_atom"
+    fn intern_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_intern_atom_reply"
+    fn get_property(c: u64, delete: u8, window: u32, property: u32, kind: u32, from: u32, len: u32) -> u32 = "xcb_get_property"
+    fn get_property_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_get_property_reply"
+    fn set_property(
+        c: u64,
+        mode: u8,
+        window: u32,
+        property: u32,
+        kind: u32,
+        format: u8,
+        len: u32,
+        data: Number,
+    ) -> u32 = "xcb_change_property"
+    fn query_tree(c: u64, window: u32) -> u32 = "xcb_query_tree"
+    fn query_tree_reply(c: u64, cookie: u32, err: u64) -> u64 = "xcb_query_tree_reply"
+    fn convert_selection(c: u64, to: u32, selection: u32, target: u32, property: u32, time: u32) -> u32 = "xcb_convert_selection"
+    fn send_event(c: u64, propagate: u8, window: u32, mask: u32, event: ClientMessage) -> u32 = "xcb_send_event"
+    fn free(p: u64) = "free"
+    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv"
+}
+
+/// Window and atom numbers are predefined up to here.
+const ATOM_ATOM: u32 = 4
+const ATOM_CARDINAL: u32 = 6
+const ATOM_WINDOW: u32 = 33
+
+const CLIENT_MESSAGE: u8 = 33
+const SELECTION_NOTIFY: u8 = 31
+
+@derive(Copy, Default)
+struct Atoms {
+    aware: u32 = 0
+    proxy: u32 = 0
+    enter: u32 = 0
+    position: u32 = 0
+    status: u32 = 0
+    leave: u32 = 0
+    drop: u32 = 0
+    finished: u32 = 0
+    selection: u32 = 0
+    copy: u32 = 0
+    uri_list: u32 = 0
+    pid: u32 = 0
+    clients: u32 = 0
+}
+
+/// What dragging over the window has led to.
+pub enum DropNews {
+    /// Files are being held over the window, or no longer are.
+    Over { inside: bool }
+    Dropped { paths: Vec<str> }
+}
+
+pub struct DropTarget {
+    priv conn: u64
+    priv root: u32
+    priv helper: u32
+    priv atoms: Atoms
+    /// The app's window, once it has been found.
+    priv window: u32 = 0
+    /// The window the drag comes from.
+    priv source: u32 = 0
+    priv over: bool = false
+}
+
+/// Under Wayland with XWayland present, makes Blood UI pick X11, where drops can work.
+pub fn prefer_x11() needs { std.sys.Env, Xcb } {
+    if !(std.sys.Env.var("DISPLAY") is .Some(_)) || !(std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_)) { return }
+    let _ = Xcb.unsetenv(c"WAYLAND_DISPLAY")
+}
+
+fn u8_at(p: u64, at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p + at).read() }
+
+fn u32_at(p: u64, at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p + at).read() }
+
+/// Connects to the X server. Without one the result does nothing.
+pub fn DropTarget.open() -> DropTarget needs { Xcb, std.Unsafe } {
+    let conn = Xcb.connect(0, 0)
+    if Xcb.has_error(conn) != 0 {
+        Xcb.disconnect(conn)
+        return DropTarget { conn: 0, root: 0, helper: 0, atoms: Atoms {} }
+    }
+    // The server's greeting: 40 bytes, its vendor's name padded to four, the pixmap formats at
+    // eight bytes each, and then the first screen, which starts with its root window.
+    let setup = Xcb.setup(conn)
+    let vendor = u32_at(setup, 24) & 0xffff
+    let formats = u8_at(setup, 29)
+    let root = u32_at(setup, 40 + (vendor.to_u64() + 3) / 4 * 4 + formats.to_u64() * 8)
+    let helper = Xcb.new_id(conn)
+    // Input-only, never shown.
+    let _ = Xcb.create_window(conn, 0, helper, root, -10, -10, 1, 1, 0, 2, 0, 0, 0)
+    let atoms = Atoms {
+        aware: atom(conn, c"XdndAware")
+        proxy: atom(conn, c"XdndProxy")
+        enter: atom(conn, c"XdndEnter")
+        position: atom(conn, c"XdndPosition")
+        status: atom(conn, c"XdndStatus")
+        leave: atom(conn, c"XdndLeave")
+        drop: atom(conn, c"XdndDrop")
+        finished: atom(conn, c"XdndFinished")
+        selection: atom(conn, c"XdndSelection")
+        copy: atom(conn, c"XdndActionCopy")
+        uri_list: atom(conn, c"text/uri-list")
+        pid: atom(conn, c"_NET_WM_PID")
+        clients: atom(conn, c"_NET_CLIENT_LIST")
+    }
+    DropTarget { conn, root, helper, atoms }
+}
+
+pub fn DropTarget.close(d: DropTarget) needs { Xcb } {
+    if d.conn != 0 { Xcb.disconnect(d.conn) }
+}
+
+/// Readable when `poll` has something to do; -1 without an X server.
+pub fn DropTarget.fd(d: DropTarget) -> i32 needs { Xcb } { if d.conn == 0 { -1 } else { Xcb.descriptor(d.conn) } }
+
+pub fn DropTarget.is_attached(d: DropTarget) -> bool { d.window != 0 }
+
+fn atom(conn: u64, name: std.ffi.CStr) -> u32 needs { Xcb, std.Unsafe } {
+    let reply = Xcb.intern_reply(conn, Xcb.intern(conn, 0, name.len().to_u16(), name), 0)
+    if reply == 0 { return 0 }
+    let found = u32_at(reply, 8)
+    Xcb.free(reply)
+    found
+}
+
+fn DropTarget.property(d: DropTarget, window: u32, name: u32, delete: bool) -> Vec<u8> needs { Xcb, std.Unsafe } {
+    let found: Vec<u8> = []
+    let cookie = Xcb.get_property(d.conn, if delete { 1 } else { 0 }, window, name, 0, 0, 0x1000000)
+    let reply = Xcb.get_property_reply(d.conn, cookie, 0)
+    if reply == 0 { return found }
+    let len = u32_at(reply, 16).to_u64() * (u8_at(reply, 1).to_u64() / 8)
+    for i in 0..len { found.push(u8_at(reply, 32 + i)) }
+    Xcb.free(reply)
+    found
+}
+
+fn number_at(bytes: [u8], at: u64) -> u32 {
+    let n: u32 = 0
+    for i in 0..4 { n |= bytes[at + i].to_u32() << (8 * i).to_u32() }
+    n
+}
+
+/// The windows to look through for our own: those the window manager lists, else all on the root.
+fn DropTarget.candidates(d: DropTarget) -> Vec<u32> needs { Xcb, std.Unsafe } {
+    let windows: Vec<u32> = []
+    let listed = d.property(d.root, d.atoms.clients, false)
+    for i in 0..listed.len() / 4 { windows.push(number_at(listed, i * 4)) }
+    if !windows.is_empty() { return windows }
+    let reply = Xcb.query_tree_reply(d.conn, Xcb.query_tree(d.conn, d.root), 0)
+    if reply == 0 { return windows }
+    let n = (u32_at(reply, 16) & 0xffff).to_u64()
+    for i in 0..n { windows.push(u32_at(reply, 32 + i * 4)) }
+    Xcb.free(reply)
+    windows
+}
+
+/// Looks for the window of process `pid` and makes it accept files. Call until `is_attached`.
+pub fn DropTarget.attach(mut d: DropTarget, pid: u32) needs { Xcb, std.Unsafe } {
+    if d.conn == 0 { return }
+    for w in d.candidates() {
+        let owner = d.property(w, d.atoms.pid, false)
+        if w == d.helper || owner.len() < 4 || number_at(owner, 0) != pid { continue }
+        d.window = w
+        for target in [w, d.helper] {
+            let _ = Xcb.set_property(d.conn, 0, target, d.atoms.aware, ATOM_ATOM, 32, 1, Number { value: 5 })
+            let _ = Xcb.set_property(d.conn, 0, target, d.atoms.proxy, ATOM_WINDOW, 32, 1, Number { value: d.helper })
+        }
+        break
+    }
+    let _ = Xcb.flush(d.conn)
+}
+
+fn DropTarget.reply(d: DropTarget, kind: u32, l1: u32, l2: u32, l4: u32) needs { Xcb } {
+    let event = ClientMessage { window: d.source, kind, l0: d.window, l1, l2, l4 }
+    let _ = Xcb.send_event(d.conn, 0, d.source, 0, event)
+    let _ = Xcb.flush(d.conn)
+}
+
+/// Handles whatever has arrived since the last call.
+pub fn DropTarget.poll(mut d: DropTarget) -> Vec<DropNews> needs { Xcb, std.Unsafe } {
+    let news: Vec<DropNews> = []
+    if d.conn == 0 { return news }
+    loop {
+        let event = Xcb.poll(d.conn)
+        if event == 0 { break }
+        let kind = u8_at(event, 0) & 127
+        let message = u32_at(event, 8)
+        if kind == CLIENT_MESSAGE && message == d.atoms.enter {
+            d.source = u32_at(event, 12)
+        } else if kind == CLIENT_MESSAGE && message == d.atoms.position {
+            d.source = u32_at(event, 12)
+            if !d.over { news.push(.Over { inside: true }) }
+            d.over = true
+            // 1: we'll take it; 2: keep telling us where it is.
+            d.reply(d.atoms.status, 3, 0, d.atoms.copy)
+        } else if kind == CLIENT_MESSAGE && message == d.atoms.leave {
+            d.leave(mut news)
+        } else if kind == CLIENT_MESSAGE && message == d.atoms.drop {
+            d.source = u32_at(event, 12)
+            let _ = Xcb.convert_selection(
+                d.conn,
+                d.helper,
+                d.atoms.selection,
+                d.atoms.uri_list,
+                d.atoms.selection,
+                u32_at(event, 20),
+            )
+            let _ = Xcb.flush(d.conn)
+        } else if kind == SELECTION_NOTIFY {
+            let property = u32_at(event, 20)
+            let paths: Vec<str> = []
+            if property != 0 {
+                let list = d.property(d.helper, property, true)
+                paths = paths_from_uris(std.text.from_utf8_lossy(list))
+            }
+            d.reply(d.atoms.finished, 1, d.atoms.copy, 0)
+            d.leave(mut news)
+            news.push(.Dropped { paths })
+        }
+        Xcb.free(event)
+    }
+    news
+}
+
+fn DropTarget.leave(mut d: DropTarget, mut news: Vec<DropNews>) {
+    if d.over { news.push(.Over { inside: false }) }
+    d.over = false
+}
+
+/// The local files in a `text/uri-list`.
+pub fn paths_from_uris(list: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for raw in list.lines() {
+        let line = raw.trim()
+        if !line.starts_with("file://") { continue }
+        // Skips a host name, as in file://localhost/home.
+        let slash = line.find_from("/", 7) catch { std.NotFound {} => continue }
+        let path = ""
+        std.enc.push_percent_decode_lossy(mut path, line[slash..])
+        paths.push(path)
+    }
+    paths
+}

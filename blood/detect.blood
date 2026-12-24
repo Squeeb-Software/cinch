@@ -1,0 +1,58 @@
+/// Which encoders this machine has.
+namespace cinch
+
+pub struct Encoders {
+    pub usable: Vec<Codec>
+    /// Why NVENC doesn't work, or empty.
+    pub nvenc_problem: str
+}
+
+/// Asks ffmpeg what it was built with, then has every NVENC encoder encode a few black frames:
+/// being listed doesn't mean the graphics card has it.
+pub fn detect_encoders() -> Encoders needs { std.sys.Process } {
+    let listing = try { run_briefly(["ffmpeg", "-hide_banner", "-encoders"], 20)?.stdout } catch {
+        std.sys.IoError { .. } => return Encoders {
+            usable: [.Remux]
+            nvenc_problem: "ffmpeg is not installed (sudo apt install ffmpeg)"
+        }
+    }
+    let usable: Vec<Codec> = []
+    let problem = ""
+    let h264 = false
+    for codec in CODECS {
+        let spec = codec.spec()
+        match spec.kind {
+            .Remux => usable.push(codec)
+            .Cpu => {
+                let works = if spec.dvd is .No {
+                    listing.contains(" ${spec.id} ")
+                } else {
+                    listing.contains(" mpeg2video ") && listing.contains(" ac3 ")
+                }
+                if works { usable.push(codec) }
+            }
+            .Nvenc => {
+                if !listing.contains(" ${spec.id} ") { continue }
+                let out = try {
+                    run_briefly(
+                        [
+                            "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "color=black:s=256x256:d=0.1", "-c:v", spec.id.clone(), "-f", "null", "-",
+                        ],
+                        20,
+                    )?
+                } catch { std.sys.IoError { .. } => continue }
+                if out.timed_out { continue }
+                if out.status is .Code(0) {
+                    usable.push(codec)
+                    if codec is .H264Nvenc { h264 = true }
+                } else if codec is .H264Nvenc {
+                    problem = last_line(out.stderr)
+                    if problem.is_empty() { problem = "unknown error" }
+                }
+            }
+        }
+    }
+    if !h264 && problem.is_empty() { problem = "this ffmpeg build has no NVENC support" }
+    Encoders { usable, nvenc_problem: problem }
+}

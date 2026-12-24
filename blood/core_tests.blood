@@ -1,0 +1,219 @@
+/// The queue and its jobs, with the processes played by the test.
+namespace cinch
+
+const PROBE: str = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"av1\",\"width\":1920,\"height\":1080,\"pix_fmt\":\"yuv420p\"}],\"format\":{\"duration\":\"100.0\",\"size\":\"1000\"}}"
+
+fn out(text: str) -> ProcNews { .Out { bytes: std.bytes.of_str(text) } }
+fn err(text: str) -> ProcNews { .Err { bytes: std.bytes.of_str(text) } }
+fn exit(code: i64) -> ProcNews { .Exit { code } }
+
+/// What the jobs asked for since last time, as one word each.
+fn asked(mut q: Queue) -> str {
+    let words: Vec<str> = []
+    for e in q.take_effects() {
+        words.push(match e {
+            .Kill { .. } => "kill"
+            .Start { argv, .. } => if argv[0] == "env" { "ffmpeg" } else { argv[0].clone() }
+        })
+    }
+    std.text.join(words, " ")
+}
+
+fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, text)? }
+
+fn queue_of(dir: str, names: [str]) -> Queue needs { std.sys.Fs } fails { std.sys.IoError } {
+    let q = Queue {}
+    q.shared.temp_dir = dir.clone()
+    let paths: Vec<str> = []
+    for n in names {
+        write(std.path.join(dir, n), "0123456789")?
+        paths.push(std.path.join(dir, n))
+    }
+    let _ = q.add_paths(paths, false)
+    q.running = true
+    q
+}
+
+test "a GPU that can't decode the source falls back to the CPU and remembers" {
+    provide { std.sys.Host, Access } {
+        let tmp = std.r#test.TempDir.with_prefix("cinch-test-")?
+        defer tmp.close_quiet()
+        let q = queue_of(tmp.path(), ["a.mkv", "b.mkv"])?
+        let prefs = Prefs { parallel: 1 }
+        assert q.pump(prefs) is .None
+        assert asked(mut q) == "ffprobe"
+        q.hear(1, out(PROBE))
+        q.hear(1, exit(0))
+        assert asked(mut q) == "ffmpeg"
+        assert q.jobs[0].status() == "Encoding (GPU)"
+        q.hear(1, err("Hardware is lac"))
+        q.hear(1, err("king required capabilities\nsame\nsame\n"))
+        q.hear(1, exit(187))
+        assert asked(mut q) == "ffmpeg"
+        assert q.jobs[0].status() == "Encoding (CPU decode)"
+        assert q.shared.no_hw_decode == ["av1"]
+
+        q.shared.now = 5_000_000_000
+        q.hear(1, out("out_time_us=25000000\nspeed=2.5x\nprogress=cont"))
+        assert q.jobs[0].progress == 0.25
+        assert q.jobs[0].eta == .Some(30.0)
+        write(std.path.join(tmp.path(), "a.mp4.part"), "01234")?
+        q.shared.now = 8_000_000_000
+        q.hear(1, exit(0))
+        assert q.jobs[0].state == .Done
+        assert q.jobs[0].message == "5 B (50% of original)"
+        assert q.jobs[0].elapsed == .Some(8.0)
+        assert is_file(std.path.join(tmp.path(), "a.mp4"))
+
+        // The second file doesn't try the GPU at all.
+        assert q.pump(prefs) is .None
+        q.hear(2, out(PROBE))
+        q.hear(2, exit(0))
+        assert q.jobs[1].status() == "Encoding (CPU decode)"
+        q.hear(2, err("Disk quota exceeded"))
+        q.hear(2, exit(1))
+        assert q.jobs[1].message == "Disk quota exceeded"
+        assert q.pump(prefs) == .Some("All done: 1 encoded, 1 failed.")
+        assert !q.running
+    }
+}
+
+test "two passes share the bar and clean up after themselves" {
+    provide { std.sys.Host, Access } {
+        let tmp = std.r#test.TempDir.with_prefix("cinch-test-")?
+        defer tmp.close_quiet()
+        let q = queue_of(tmp.path(), ["a.mkv"])?
+        let prefs = Prefs { opts: Opts { container: .Webm, vcodec: .Vp9, quality: 32, two_pass: true } }
+        let _ = q.pump(prefs)
+        q.hear(1, out(PROBE))
+        q.hear(1, exit(0))
+        let stats = std.path.join(tmp.path(), "cinch-2pass-0")
+        assert is_folder(stats)
+        assert q.jobs[0].status() == "Encoding (GPU decode, CPU encode) · pass 1/2"
+        q.hear(1, out("out_time_us=50000000\nspeed=1x\n"))
+        assert q.jobs[0].progress == 0.25
+        assert q.jobs[0].eta == .Some(150.0)
+        q.hear(1, exit(0))
+        assert q.jobs[0].pass == .Second && q.jobs[0].progress == 0.5
+        write(std.path.join(tmp.path(), "a.webm.part"), "01")?
+        q.hear(1, exit(0))
+        assert q.jobs[0].state == .Done
+        assert !is_folder(stats)
+    }
+}
+
+test "a hung GPU decode is killed and retried; a stopped file goes back in the queue" {
+    provide { std.sys.Host, Access } {
+        let tmp = std.r#test.TempDir.with_prefix("cinch-test-")?
+        defer tmp.close_quiet()
+        let q = queue_of(tmp.path(), ["a.mkv"])?
+        let _ = q.pump(Prefs {})
+        q.hear(1, out(PROBE))
+        q.hear(1, exit(0))
+        let _ = asked(mut q)
+        q.shared.now = 60_000_000_000
+        q.check_stalls()
+        assert asked(mut q) == ""
+        q.shared.now += 1
+        q.check_stalls()
+        assert asked(mut q) == "kill ffmpeg"
+        assert q.jobs[0].status() == "Encoding (GPU+CPU)"
+
+        write(std.path.join(tmp.path(), "a.mp4.part"), "01234")?
+        q.stop()
+        assert asked(mut q) == "kill"
+        assert q.jobs[0].state == .Queued
+        assert !is_file(std.path.join(tmp.path(), "a.mp4.part"))
+    }
+}
+
+test "bad files, unwritable folders and a missing ffmpeg each say so" {
+    provide { std.sys.Host, Access } {
+        let tmp = std.r#test.TempDir.with_prefix("cinch-test-")?
+        defer tmp.close_quiet()
+        let q = queue_of(tmp.path(), ["a.mkv", "b.mkv"])?
+        let _ = q.pump(Prefs {})
+        q.hear(1, err("[mov] junk\na.mkv: Invalid data found\n"))
+        q.hear(1, exit(1))
+        assert q.jobs[0].message == "a.mkv: Invalid data found"
+        q.not_started(2)
+        assert q.jobs[1].message == "Could not start ffmpeg/ffprobe – is it installed?"
+        let both: Set<u64> = Set.new()
+        both.insert(1)
+        both.insert(2)
+        q.requeue(both)
+        q.running = true
+        assert q.pump(Prefs { out_custom: true, out_dir: "/proc/nope" }) == .Some("All done: 0 encoded, 2 failed.")
+        assert q.jobs[0].message == "Can't write to /proc/nope"
+    }
+}
+
+test "folders are searched, repeats skipped, and taken names numbered" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cinch-test-")?
+        defer tmp.close_quiet()
+        let sub = std.path.join(tmp.path(), "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        for n in ["b.MP4", "a.mkv", "notes.txt", "sub/c.webm"] { write(std.path.join(tmp.path(), n), "x")? }
+        let q = Queue {}
+        assert q.add_paths([tmp.path()], false) == (3, 3)
+        assert q.add_paths([tmp.path()], false) == (0, 3)
+        let names = q.jobs.map { j => name_of(j.src) }
+        assert names == ["a.mkv", "b.MP4", "c.webm"]
+        let a = std.path.join(tmp.path(), "a.mkv")
+        let reserved: Set<str> = Set.new()
+        reserved.insert(std.path.join(tmp.path(), "a (1).mkv"))
+        assert name_of(unique_output(a, tmp.path(), "", ".mkv", reserved)) == "a (2).mkv"
+        assert name_of(unique_output(a, tmp.path(), "_x", ".mp4", reserved)) == "a_x.mp4"
+    }
+}
+
+test "settings survive a round trip along with keys we don't know" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cinch-test-")?
+        defer tmp.close_quiet()
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "cinch"))?
+        write(
+            std.path.join(tmp.path(), "cinch/settings.json"),
+            "{\"future\": [1], \"parallel\": 9, \"user_presets\": {\"odd\": {\"vcodec\": \"nope\"}}}",
+        )?
+        let s = Settings.load(tmp.path())
+        let p = s.prefs("/home/x")
+        assert p.parallel == 6 && p.out_dir == "/home/x/Videos/Encoded" && !p.out_custom
+        p.out_dir = ""
+        p.suffix = "_é\""
+        p.opts.quality = 30
+        s.set_prefs(p)
+        s.save_preset("Mine", p.opts)
+        s.save()
+        let again = Settings.load(tmp.path())
+        let q = again.prefs("/home/x")
+        assert q.out_dir == "" && q.suffix == "_é\"" && q.opts == p.opts
+        assert again.user_presets().len() == 1 && again.user_presets()[0].name == "Mine"
+        let text = std.sys.Fs.read_text(again.path)?
+        assert text.contains("\"future\"") && text.contains("\"odd\"")
+        again.delete_preset("Mine")
+        assert again.user_presets().is_empty()
+    }
+}
+
+test "the Qt version's settings are read" {
+    let v = parse_qt_settings("[Other]\nparallel=5\n[General]\nparallel=3\nautostart=true\nsuffix=\"a\\\"b\"\ngeometry=@ByteArray(x)\ncurrent=\"{\\\"container\\\": \\\"mkv\\\", \\\"vcodec\\\": \\\"copy\\\"}\"\n")
+    let p = (Settings { path: "", data: v }).prefs("/h")
+    assert p.parallel == 3 && p.autostart && p.suffix == "a\"b" && p.opts.vcodec == .Remux
+}
+
+test "times, sizes and usage" {
+    assert fmt_time(59.9) == "0:59" && fmt_time(3725.0) == "1:02:05"
+    assert fmt_size(1023.0) == "1023 B" && fmt_size(1536.0) == "1.5 KB" && fmt_size(5.0e12) == "4.5 TB"
+    assert stem_of("/a/b.c.mkv") == "b.c" && stem_of("/a/.hidden") == ".hidden"
+    assert parse_cpu("cpu  10 0 10 70 10 0 0 0 5 5\ncpu0 1 1 1 1\n") == .Some(CpuTimes { busy: 20, total: 100 })
+    assert parse_memory("MemTotal: 100 kB\nMemFree: 10 kB\nMemAvailable:  25 kB\n") == .Some((76800.0, 102400.0))
+    let gpus = parse_nvidia_smi("12, 80, 1024, 8192\n[N/A], 1, 2, 3\n")
+    assert gpus.len() == 1 && gpus[0].busy == 12.0 && gpus[0].encoder == .Some(80.0)
+}
+
+test "dropped files come as percent-encoded addresses" {
+    let paths = paths_from_uris("# note\r\nfile:///home/a%20b/%C3%A9.mkv\r\nfile://localhost/x.mp4\r\nhttps://e.com/y.mp4\r\n")
+    assert paths == ["/home/a b/é.mkv", "/x.mp4"]
+}

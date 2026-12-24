@@ -1,0 +1,41 @@
+/// The settings panel's rules: what follows from choosing a container, a codec or a preset.
+namespace cinch
+
+fn app_with(usable: [Codec]) -> App {
+    let codecs: Vec<Codec> = []
+    for c in usable { codecs.push(c) }
+    let settings = Settings.of(std.json.object().finish())
+    App.new(settings, Encoders { usable: codecs, nvenc_problem: "" }, "/home/x")
+}
+
+test "a container without the codec picks one that fits, with its own quality" {
+    provide { std.sys.Host, Access } {
+        let a = app_with([.H264Nvenc, .Vp9, .Mpeg2Pal, .Remux])
+        assert a.preset() is .Some(p) && p.name == "MP4 · H.264 – plays everywhere"
+        a.update(.PickContainer { c: .Webm })
+        assert a.prefs.opts.vcodec == .Vp9 && a.prefs.opts.quality == Codec.Vp9.spec().q
+        assert a.codecs() == [.Vp9, .Remux] || a.codecs() == [.Vp9]
+        a.update(.PickContainer { c: .Dvd })
+        assert a.prefs.opts.vcodec == .Mpeg2Pal && a.prefs.opts.quality == Codec.Mpeg2Pal.spec().q
+        a.update(.PickContainer { c: .Mp4 })
+        assert a.prefs.opts.vcodec == .H264Nvenc && a.prefs.opts.quality == Codec.H264Nvenc.spec().q
+    }
+}
+
+test "changing a preset's settings makes them custom, and picking it brings them back" {
+    provide { std.sys.Host, Access } {
+        let a = app_with([.H264Nvenc, .SvtAv1, .Remux])
+        a.update(.Quality { value: 30.0 })
+        assert a.preset() is .None
+        a.update(.PickPreset { ix: 1 })
+        assert a.prefs.opts.quality == 23
+        // Presets for encoders this machine lacks aren't offered.
+        assert a.presets().all { p => a.usable.contains(p.opts.vcodec) }
+        // SVT-AV1 has no two-pass here, so the tick box doesn't count.
+        a.update(.TwoPass)
+        assert a.opts().two_pass
+        a.update(.PickContainer { c: .Mkv })
+        a.update(.PickCodec { c: .SvtAv1 })
+        assert !a.opts().two_pass
+    }
+}

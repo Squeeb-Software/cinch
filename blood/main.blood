@@ -1,0 +1,195 @@
+/// Starts Cinch and connects its window to the processes and the drops from file managers.
+namespace cinch
+
+const USAGE: str = "Usage: cinch [OPTION] [FILE|FOLDER...]
+
+Drag-and-drop batch video encoder. Files and folders given on the command
+line are added to the queue.
+
+  -h, --help       show this help and exit
+  -V, --version    show the version and exit
+"
+
+@derive(Copy, Eq)
+pub enum Win { Main }
+
+/// Carries out what the app asked for. Returns whether there was anything.
+fn run_asks(mut a: App, mut procs: Procs) -> bool needs { std.sys.Process, std.sys.Fs, Access } {
+    let any = !a.asks.is_empty()
+    loop {
+        let effects = a.queue.take_effects()
+        if effects.is_empty() { break }
+        any = true
+        for e in effects {
+            match e {
+                .Kill { id } => procs.kill(.Job { id })
+                .Start { id, argv } => {
+                    try { procs.start(.Job { id }, argv)? } catch { std.sys.IoError { .. } => a.queue.not_started(id) }
+                }
+            }
+        }
+        // A file that couldn't be started makes room for the next.
+        a.pump()
+    }
+    for ask in std.mem.take(mut a.asks) {
+        match ask {
+            .Pick { owner, argv } => {
+                try { procs.start(owner, argv)? } catch {
+                    std.sys.IoError { .. } => {
+                        a.picking = false
+                        a.notice(
+                            "Can't show a file dialog"
+                            "Cinch uses zenity to choose files (sudo apt install zenity). Without it, drop files on the window or give them on the command line."
+                        )
+                    }
+                }
+            }
+            .Open { path } => {
+                try { launch(["xdg-open", path.clone()])? } catch {
+                    std.sys.IoError { kind, .. } => a.notice("Can't open it", "$path: ${io_reason(kind)}")
+                }
+            }
+        }
+    }
+    any
+}
+
+/// Passes on what the processes printed. File dialogs and nvidia-smi are read once they end.
+/// Returns whether there was anything.
+fn hear_processes(mut a: App, mut procs: Procs, mut answer: Vec<u8>, mut gpu: Vec<u8>) -> bool needs { std.sys.Process, std.sys.Fs, Access } {
+    let events = procs.poll()
+    if events.is_empty() { return false }
+    for e in events {
+        match e.owner {
+            .Job { id } => a.queue.hear(id, e.news)
+            .GpuUsage => match e.news {
+                .Out { bytes } => gpu.push_bytes(bytes)
+                .Err { .. } => {}
+                .Exit { code } => {
+                    let gpus = parse_nvidia_smi(std.text.from_utf8_lossy(gpu))
+                    gpu.clear()
+                    if code != 0 || gpus.is_empty() { a.usage.no_nvidia = true } else { a.usage.set_gpus(gpus) }
+                }
+            }
+            _ => match e.news {
+                .Out { bytes } => answer.push_bytes(bytes)
+                .Err { .. } => {}
+                .Exit { code } => {
+                    let paths: Vec<str> = []
+                    let text = std.text.from_utf8_lossy(answer)
+                    if code == 0 {
+                        for line in text.lines() {
+                            if !line.is_empty() { paths.push(line.clone()) }
+                        }
+                    }
+                    answer.clear()
+                    a.chosen(e.owner, paths)
+                }
+            }
+        }
+    }
+    a.pump()
+    true
+}
+
+/// Shows the window until it's closed. Returns whether it could be shown.
+fn show(mut a: App) -> bool needs { std.sys.Host, Access, Xcb, std.Unsafe, ui.WindowHost } {
+    let procs = Procs.new()
+    defer procs.close()
+    let answer: Vec<u8> = []
+    let gpu: Vec<u8> = []
+    let drops = DropTarget.open()
+    defer drops.close()
+    let drop_fd = drops.fd()
+    let next_usage: u64 = 0
+    let opened = false
+
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    while r.next(
+        mut a,
+        { a, mut sh =>
+            sh.window_with(.Main, a.title(), ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size { w: 1150.0, h: 760.0 }
+                    min: .Some(ui.app.Size { w: 980.0, h: 600.0 })
+                    close: .Ask
+                }
+                theme: a.theme
+                capacity: 1024
+            })
+            sh.on_close(.Close)
+            // Every tick draws the window, so it only hurries while there is something to follow.
+            sh.every("tick", std.time.millis(if a.busy { 200 } else { 2000 }), .Tick)
+            if drop_fd >= 0 { sh.fd(drop_fd, .DropReady) }
+        },
+        { _w, a, mut v => draw(a, mut v) },
+        { mut a, move m, mut cmds =>
+            a.now = std.sys.Clock.now()
+            let naming = m is .AskSavePreset
+            a.update(move m)
+            if naming { cmds.focus(preset_name_field()) }
+        },
+    ) {
+        if a.quit { break }
+        // The timer would keep a failed launch running with no window.
+        if !r.is_open(.Main) { break }
+        opened = true
+        a.now = std.sys.Clock.now()
+        a.queue.shared.now = a.now
+
+        if !drops.is_attached() { drops.attach(std.sys.Process.pid()) }
+        for news in drops.poll() {
+            match news {
+                .Over { inside } => { a.dragging = inside }
+                .Dropped { paths } => a.add_paths(paths, false)
+            }
+            r.invalidate_all()
+        }
+        if a.now >= next_usage {
+            next_usage = a.now + 2_000_000_000
+            a.usage.refresh()
+            if !a.usage.no_nvidia && !procs.has(.GpuUsage) {
+                try { procs.start(.GpuUsage, NVIDIA_SMI)? } catch { std.sys.IoError { .. } => { a.usage.no_nvidia = true } }
+            }
+            r.invalidate_all()
+        }
+        a.queue.check_stalls()
+        // What changes here comes after the window was drawn, so it has to be drawn again.
+        if hear_processes(mut a, mut procs, mut answer, mut gpu) { r.invalidate_all() }
+        if run_asks(mut a, mut procs) { r.invalidate_all() }
+        a.busy = !procs.is_empty() || !drops.is_attached()
+    }
+    opened
+}
+
+fn run(files: [str]) -> u8 needs { std.sys.Host, Access, Xcb, std.Unsafe, ui.WindowHost } {
+    prefer_x11()
+    let config = config_home()
+    let a = App.new(Settings.load(config), detect_encoders(), home_folder())
+    a.theme = detect_theme(config)
+    a.queue.shared.temp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    a.now = std.sys.Clock.now()
+    if files.len() > 0 { a.add_paths(files, true) }
+
+    if !show(mut a) {
+        std.sys.Stdio.eprintln("cinch: can't open a window (on Linux this needs wgpu-native and a Vulkan driver)")
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Access, Xcb, std.Unsafe, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+            std.sys.Stdio.write_out(USAGE) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if args.len() > 0 && (args[0] == "-V" || args[0] == "--version") {
+            std.sys.Stdio.write_out("$APP_NAME $VERSION\n") catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        run(args)
+    }
+}

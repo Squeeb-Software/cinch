@@ -1,0 +1,232 @@
+/// Settings and saved presets, in the same `~/.config/cinch/settings.json` the Python version uses.
+namespace cinch
+
+/// Reads one set of encoding settings, or nothing when the encoder or container is unknown.
+/// Anything else that's missing or malformed gets its default.
+pub fn opts_from_json(v: std.json.Value) -> Option<Opts> {
+    let .Some(container) = container_of(text_of(v, "container")) else { return .None }
+    let .Some(vcodec) = codec_of(text_of(v, "vcodec")) else { return .None }
+    .Some(Opts {
+        container
+        vcodec
+        quality: whole_of(v, "quality", vcodec.spec().q)
+        speed: std.num.min(whole_of(v, "speed", 2), 4)
+        max_height: whole_of(v, "max_height", 0)
+        audio: audio_of(text_of(v, "audio")) ?? AudioMode.Stereo
+        subs: flag_of(v, "subs", true)
+        no_bigger: flag_of(v, "no_bigger", true)
+        // Presets saved before 1.1 don't have it.
+        two_pass: flag_of(v, "two_pass", false)
+    })
+}
+
+fn whole_of(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    let .Some(n) = number_of(v, key) else { return fallback }
+    if n >= 0.0 { n.to_u64() } else { fallback }
+}
+
+fn flag_of(v: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(field) = v.get_view(key) else { return fallback }
+    field.as_bool() ?? fallback
+}
+
+pub fn Opts.to_json(o: Opts) -> std.json.Value {
+    let b = std.json.object()
+    b.push("container", .Str { value: o.container.spec().id })
+    b.push("vcodec", .Str { value: o.vcodec.spec().id })
+    b.push("quality", std.json.Value.from_u64(o.quality))
+    b.push("speed", std.json.Value.from_u64(o.speed))
+    b.push("max_height", std.json.Value.from_u64(o.max_height))
+    b.push("audio", .Str { value: o.audio.id() })
+    b.push("subs", .Bool { value: o.subs })
+    b.push("no_bigger", .Bool { value: o.no_bigger })
+    b.push("two_pass", .Bool { value: o.two_pass })
+    b.finish()
+}
+
+/// Everything in the settings panel.
+pub struct Prefs {
+    pub opts: Opts = Opts {}
+    /// How many files to encode at once, 1 to 6.
+    pub parallel: u64 = 2
+    /// Save to `out_dir` rather than beside each source file.
+    pub out_custom: bool = false
+    pub out_dir: str = ""
+    pub suffix: str = ""
+    pub autostart: bool = false
+}
+
+/// The settings file. Keys Cinch doesn't know are kept as they are.
+pub struct Settings {
+    pub path: str
+    priv data: std.json.Value
+}
+
+/// `$XDG_CONFIG_HOME`, or `~/.config`.
+pub fn config_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") { return dir.clone() }
+    std.path.join(home_folder(), ".config")
+}
+
+pub fn home_folder() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/" }
+
+/// Reads the settings, or on the first run those of the older Qt version of Cinch.
+pub fn Settings.load(config_dir: str) -> Settings needs { std.sys.Fs } {
+    let path = std.path.join(config_dir, "cinch/settings.json")
+    let data = try {
+        std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => qt_settings(std.path.join(config_dir, "nvencoder/nvencoder.conf"))
+        _ => std.json.object().finish()
+    }
+    if !data.is_object() { data = std.json.object().finish() }
+    Settings { path, data }
+}
+
+fn qt_settings(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return std.json.object().finish() }
+    parse_qt_settings(text)
+}
+
+/// The settings we know from the `[General]` section of a Qt `.conf` file.
+pub fn parse_qt_settings(text: str) -> std.json.Value {
+    let found = std.json.object()
+    let general = false
+    for line in text.lines() {
+        if line.starts_with("[") {
+            general = line.trim() == "[General]"
+            continue
+        }
+        let eq = line.find("=") catch { std.NotFound {} => continue }
+        let key = line[0..eq].trim()
+        let known = one_of(key, [
+            "current",
+            "user_presets",
+            "parallel",
+            "out_custom",
+            "out_dir",
+            "suffix",
+            "autostart",
+            "last_dir",
+        ])
+        if !general || !known { continue }
+        let raw = unquote_qt(line[eq + 1..].trim())
+        if key == "current" || key == "user_presets" {
+            let value = std.json.Value.parse(raw) catch { std.json.Bad { .. } => continue }
+            found.push(key, value)
+        } else if raw == "true" || raw == "false" {
+            found.push(key, .Bool { value: raw == "true" })
+        } else {
+            found.push(key, .Str { value: raw })
+        }
+    }
+    found.finish()
+}
+
+fn unquote_qt(raw: str) -> str {
+    if raw.len() < 2 || !raw.starts_with("\"") || !raw.ends_with("\"") { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let escaped = false
+    for i in 1..raw.len() - 1 {
+        let c = raw.byte(i)
+        if escaped {
+            escaped = false
+            out.push_byte(match c {
+                'n' => '\n'
+                't' => '\t'
+                'r' => '\r'
+                _ => c
+            })
+        } else if c == '\\' {
+            escaped = true
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+pub fn Settings.set(mut s: Settings, key: str, move value: std.json.Value) {
+    s.data = with_key(s.data, key, .Some(value))
+}
+
+/// `object` with `key` replaced, added or (given nothing) removed. The order of keys is kept.
+fn with_key(object: std.json.Value, key: str, move value: Option<std.json.Value>) -> std.json.Value {
+    let b = std.json.object()
+    let placed = false
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key {
+                b.push(keys[i], values[i].clone())
+            } else if value is .Some(v) {
+                b.push(key, v.clone())
+                placed = true
+            }
+        }
+    }
+    if !placed && value is .Some(v) { b.push(key, v.clone()) }
+    b.finish()
+}
+
+/// Writes the file. A failure to save is not worth interrupting anyone's work for.
+pub fn Settings.save(s: Settings) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(folder_of(s.path))?
+        std.sys.Fs.write_atomic(s.path, std.bytes.of_str(std.json.format_pretty(s.data.encode())?))?
+    } catch { _ => {} }
+}
+
+/// A text setting that isn't empty.
+pub fn Settings.text(s: Settings, key: str) -> Option<str> {
+    let t = text_of(s.data, key)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+pub fn Settings.prefs(s: Settings, home: str) -> Prefs {
+    let opts = Opts {}
+    if s.data.get_view("current") is .Some(v) && opts_from_json(v) is .Some(o) { opts = o }
+    let has_dir = s.data.get_view("out_dir") is .Some(_)
+    Prefs {
+        opts
+        parallel: std.num.clamp(whole_of(s.data, "parallel", 2), 1, 6)
+        out_custom: flag_of(s.data, "out_custom", false)
+        out_dir: if has_dir { text_of(s.data, "out_dir") } else { std.path.join(home, "Videos/Encoded") }
+        suffix: text_of(s.data, "suffix")
+        autostart: flag_of(s.data, "autostart", false)
+    }
+}
+
+pub fn Settings.set_prefs(mut s: Settings, p: Prefs) {
+    s.set("current", p.opts.to_json())
+    s.set("parallel", std.json.Value.from_u64(p.parallel))
+    s.set("out_custom", .Bool { value: p.out_custom })
+    s.set("out_dir", .Str { value: p.out_dir.clone() })
+    s.set("suffix", .Str { value: p.suffix.clone() })
+    s.set("autostart", .Bool { value: p.autostart })
+}
+
+/// The presets someone saved, leaving out any that can't be read.
+pub fn Settings.user_presets(s: Settings) -> Vec<Preset> {
+    let found: Vec<Preset> = []
+    if s.data.get_view("user_presets") is .Some(all) && all is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if opts_from_json(values[i]) is .Some(opts) { found.push(Preset { name: keys[i].clone(), opts }) }
+        }
+    }
+    found
+}
+
+fn Settings.saved_presets(s: Settings) -> std.json.Value {
+    s.data.get("user_presets") catch { NotFound {} => std.json.object().finish() }
+}
+
+pub fn Settings.save_preset(mut s: Settings, name: str, opts: Opts) {
+    s.set("user_presets", with_key(s.saved_presets(), name, .Some(opts.to_json())))
+}
+
+pub fn Settings.delete_preset(mut s: Settings, name: str) {
+    s.set("user_presets", with_key(s.saved_presets(), name, .None))
+}
+
+/// Settings held in memory only.
+pub fn Settings.of(move data: std.json.Value) -> Settings { Settings { path: "", data } }

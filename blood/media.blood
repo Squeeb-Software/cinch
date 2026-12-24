@@ -1,0 +1,114 @@
+/// What ffprobe says about a source file.
+namespace cinch
+
+pub struct AudioStream {
+    pub codec: str
+    pub channels: u64
+    /// Bits per second, when the file says.
+    pub bps: Option<f64>
+}
+
+pub struct MediaInfo {
+    /// Seconds.
+    pub duration: Option<f64> = .None
+    pub has_video: bool = false
+    pub vcodec: str = ""
+    pub audio: Vec<AudioStream> = []
+    pub sub_codecs: Vec<str> = []
+    pub has_attachments: bool = false
+    /// Bits per second of the whole file.
+    pub total_bps: Option<f64> = .None
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub pix_fmt: str = ""
+    /// Width of one pixel relative to its height.
+    pub pixel_aspect: f64 = 1.0
+    pub rotation: i64 = 0
+}
+
+/// A number that ffprobe may write as a JSON number or as a string.
+fn number_of(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    if field.as_f64() is .Some(n) { return .Some(n) }
+    let .Some(text) = field.as_str_view() else { return .None }
+    (try std.num.parse_f64(text.trim())).ok()
+}
+
+fn positive_of(v: std.json.Value, key: str) -> Option<f64> {
+    if number_of(v, key) is .Some(n) && n > 0.0 { return .Some(n) }
+    .None
+}
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(field) = v.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+fn is_cover_art(stream: std.json.Value) -> bool {
+    let .Some(d) = stream.get_view("disposition") else { return false }
+    positive_of(d, "attached_pic") is .Some(_)
+}
+
+fn rotation_of(video: std.json.Value) -> i64 {
+    let turn: i64 = 0
+    if video.get_view("side_data_list") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(side) = list.at_view(i) else { break }
+            if number_of(side, "rotation") is .Some(r) { turn = r.to_i64() }
+        }
+    }
+    if turn != 0 { return turn }
+    let .Some(tags) = video.get_view("tags") else { return 0 }
+    (number_of(tags, "rotate") ?? 0.0).to_i64()
+}
+
+/// Reads `num:den`, taking anything malformed as square pixels.
+fn aspect_of(ratio: str) -> f64 {
+    let parts = ratio.split(":")
+    if parts.len() != 2 { return 1.0 }
+    let num = std.num.parse_i64(parts[0].trim()) ?? 0
+    let den = std.num.parse_i64(parts[1].trim()) ?? 0
+    if num > 0 && den > 0 { num.to_f64() / den.to_f64() } else { 1.0 }
+}
+
+/// Reads the JSON that `ffprobe -show_format -show_streams` prints.
+pub fn parse_probe(json: str) -> MediaInfo fails { std.json.Bad } {
+    let data = std.json.Value.parse(json)?
+    let info = MediaInfo {}
+    if data.get_view("format") is .Some(format) {
+        info.duration = number_of(format, "duration")
+        info.total_bps = positive_of(format, "bit_rate")
+    }
+    if data.get_view("streams") is .Some(streams) {
+        for i in 0..streams.len() {
+            let .Some(s) = streams.at_view(i) else { break }
+            let kind = text_of(s, "codec_type")
+            if kind == "video" && !info.has_video && !is_cover_art(s) {
+                info.has_video = true
+                info.vcodec = text_of(s, "codec_name")
+                info.width = (positive_of(s, "width") ?? 0.0).to_u64()
+                info.height = (positive_of(s, "height") ?? 0.0).to_u64()
+                info.pix_fmt = text_of(s, "pix_fmt")
+                info.pixel_aspect = aspect_of(text_of(s, "sample_aspect_ratio"))
+                info.rotation = rotation_of(s)
+                if info.duration is .None { info.duration = number_of(s, "duration") }
+            } else if kind == "audio" {
+                info.audio.push(AudioStream {
+                    codec: text_of(s, "codec_name")
+                    channels: (positive_of(s, "channels") ?? 2.0).to_u64()
+                    bps: positive_of(s, "bit_rate")
+                })
+            } else if kind == "subtitle" {
+                info.sub_codecs.push(text_of(s, "codec_name"))
+            } else if kind == "attachment" {
+                info.has_attachments = true
+            }
+        }
+    }
+    if info.total_bps is .None && data.get_view("format") is .Some(format) {
+        if positive_of(format, "size") is .Some(size) && info.duration is .Some(d) && d > 0.0 {
+            info.total_bps = .Some(size * 8.0 / d)
+        }
+    }
+    info
+}

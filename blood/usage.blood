@@ -1,0 +1,162 @@
+/// CPU, memory and GPU usage, from `/proc`, `nvidia-smi` and sysfs.
+namespace cinch
+
+@derive(Copy, Eq, Show)
+pub struct CpuTimes {
+    pub busy: u64
+    pub total: u64
+}
+
+@derive(Copy, Show)
+pub struct GpuUsage {
+    /// Percent busy.
+    pub busy: f64
+    /// Percent of the video encoder, where the driver says.
+    pub encoder: Option<f64> = .None
+    pub mem_used: f64 = 0.0
+    pub mem_total: f64 = 0.0
+}
+
+/// What the status bar shows.
+pub struct Usage {
+    pub cpu: Option<f64> = .None
+    pub threads: u64 = 0
+    pub mem_used: f64 = 0.0
+    pub mem_total: f64 = 0.0
+    /// The busiest card, and how many there are.
+    pub gpu: Option<GpuUsage> = .None
+    pub gpu_count: u64 = 0
+    pub last: Option<CpuTimes> = .None
+    /// Set once `nvidia-smi` is known not to work here.
+    pub no_nvidia: bool = false
+}
+
+/// Time spent by all CPUs together, from the first line of `/proc/stat`.
+pub fn parse_cpu(stat: str) -> Option<CpuTimes> {
+    let total: u64 = 0
+    let idle: u64 = 0
+    let at: u64 = 0
+    for line in stat.lines() {
+        for word in line.split(" ") {
+            if word.is_empty() || word == "cpu" { continue }
+            let n = std.num.parse_u64(word) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+            // Guest time (from the ninth number on) is already counted in user and nice.
+            if at < 8 { total += n }
+            // Idle and iowait.
+            if at == 3 || at == 4 { idle += n }
+            at += 1
+        }
+        break
+    }
+    if at < 4 { return .None }
+    .Some(CpuTimes { busy: total - idle, total })
+}
+
+fn count_threads(stat: str) -> u64 {
+    let n: u64 = 0
+    for line in stat.lines() {
+        if line.starts_with("cpu") && !line.starts_with("cpu ") { n += 1 }
+    }
+    n
+}
+
+/// Used and total memory in bytes, from `/proc/meminfo`.
+pub fn parse_memory(meminfo: str) -> Option<(f64, f64)> {
+    let total: Option<f64> = .None
+    let available: Option<f64> = .None
+    let free: Option<f64> = .None
+    for line in meminfo.lines() {
+        let colon = line.find(":") catch { std.NotFound {} => continue }
+        let rest = line[colon + 1..].clone()
+        let amount = rest.replace("kB", "")
+        let kb = std.num.parse_f64(amount.trim()) catch { std.Malformed { .. } => continue }
+        let bytes = kb * 1024.0
+        match line[0..colon] {
+            "MemTotal" => { total = .Some(bytes) }
+            "MemAvailable" => { available = .Some(bytes) }
+            "MemFree" => { free = .Some(bytes) }
+            _ => {}
+        }
+    }
+    let .Some(all) = total else { return .None }
+    if available is .None { available = free }
+    let .Some(spare) = available else { return .None }
+    if all <= 0.0 { return .None }
+    .Some((all - spare, all))
+}
+
+pub const NVIDIA_SMI: [str; 3] = [
+    "nvidia-smi",
+    "--query-gpu=utilization.gpu,utilization.encoder,memory.used,memory.total",
+    "--format=csv,noheader,nounits",
+]
+
+pub fn parse_nvidia_smi(csv: str) -> Vec<GpuUsage> {
+    let gpus: Vec<GpuUsage> = []
+    for line in csv.lines() {
+        let n: Vec<f64> = []
+        for part in line.split(",") {
+            if (try std.num.parse_f64(part.trim())).ok() is .Some(x) { n.push(x) }
+        }
+        if n.len() != 4 { continue }
+        let mib = 1024.0 * 1024.0
+        gpus.push(GpuUsage { busy: n[0], encoder: .Some(n[1]), mem_used: n[2] * mib, mem_total: n[3] * mib })
+    }
+    gpus
+}
+
+fn read_number(path: str) -> Option<f64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    (try std.num.parse_f64(text.trim())).ok()
+}
+
+/// AMD (and other) cards that report their load in sysfs.
+fn read_drm_gpus() -> Vec<GpuUsage> needs { std.sys.Fs } {
+    let gpus: Vec<GpuUsage> = []
+    let cards = std.sys.Fs.list("/sys/class/drm") catch { std.sys.IoError { .. } => return gpus }
+    for card in cards {
+        // `card0` is a card; `card0-HDMI-A-1` is one of its connectors.
+        if !card.name.starts_with("card") || card.name.contains("-") { continue }
+        let dev = "/sys/class/drm/${card.name}/device"
+        let .Some(busy) = read_number("$dev/gpu_busy_percent") else { continue }
+        gpus.push(GpuUsage {
+            busy
+            mem_used: read_number("$dev/mem_info_vram_used") ?? 0.0
+            mem_total: read_number("$dev/mem_info_vram_total") ?? 0.0
+        })
+    }
+    gpus
+}
+
+pub fn Usage.set_gpus(mut u: Usage, gpus: Vec<GpuUsage>) {
+    u.gpu_count = gpus.len()
+    u.gpu = .None
+    for g in gpus {
+        if !(u.gpu is .Some(best) && best.busy >= g.busy) { u.gpu = .Some(g) }
+    }
+}
+
+/// Takes a new reading of everything but NVIDIA cards, which `nvidia-smi` answers for later.
+pub fn Usage.refresh(mut u: Usage) needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_text("/proc/stat")).ok() is .Some(stat) {
+        u.threads = count_threads(stat)
+        let now = parse_cpu(stat)
+        if now is .Some(b) && u.last is .Some(a) && b.total > a.total && b.busy >= a.busy {
+            u.cpu = .Some((b.busy - a.busy).to_f64() / (b.total - a.total).to_f64())
+        }
+        if now is .Some(_) { u.last = now }
+    }
+    if (try std.sys.Fs.read_text("/proc/meminfo")).ok() is .Some(text) && parse_memory(text) is .Some(mem) {
+        u.mem_used = mem.0
+        u.mem_total = mem.1
+    }
+    if u.no_nvidia { u.set_gpus(read_drm_gpus()) }
+}
+
+pub fn GpuUsage.describe(g: GpuUsage, cards: u64) -> str {
+    let s = "GPU: ${std.text.fmt_f64_fixed_ties_even(g.busy, 0)}% busy"
+    if g.encoder is .Some(e) { s.push(" · video encoder (NVENC): ${std.text.fmt_f64_fixed_ties_even(e, 0)}% busy") }
+    if g.mem_total > 0.0 { s.push(" · video memory: ${fmt_size(g.mem_used)} of ${fmt_size(g.mem_total)} in use") }
+    if cards > 1 { s.push(" · busiest of $cards GPUs") }
+    s
+}

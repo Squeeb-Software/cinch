@@ -1,0 +1,47 @@
+namespace cinch
+
+/// Reads settings as the JSON files hold them.
+priv fn expect_opts(v: std.json.Value) -> Opts {
+    let read = opts_from_json(v)
+    assert read is .Some(_)
+    read ?? Opts {}
+}
+
+test "every ffmpeg command matches the Python version's" {
+    provide { std.sys.Host } {
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("testdata/commands.json")?)?
+        assert cases.len() > 100
+        for i in 0..cases.len() {
+            let c = cases.at(i)?
+            let info = parse_probe(c.get("probe")?.encode())?
+            let opts = expect_opts(c.get("opts")?)
+            assert (incompatibility(info, opts) ?? "-") == (c.get("problem")?.as_str() ?? "-")
+            let runs = c.get("runs")?
+            let strategies = strategies_for(info, opts, ["av1"])
+            assert strategies.len() * (if opts.uses_passes() { 2 } else { 1 }) == runs.len()
+            for j in 0..runs.len() {
+                let run = runs.at(j)?
+                let strategy = strategies[if opts.uses_passes() { j / 2 } else { j }]
+                assert strategy.id() == (run.get("strategy")?.as_str() ?? "")
+                assert strategy.label(opts.vcodec) == (run.get("label")?.as_str() ?? "")
+                let pass = match run.get("pass")?.as_u64() ?? 0 { 1 => Pass.First, 2 => Pass.Second, _ => Pass.Single }
+                let got = ffmpeg_args("/in/a b.mkv", "/out/a.part", info, opts, strategy, pass, "/tmp/p/pass")
+                let want = run.get("args")?
+                let expected: Vec<str> = []
+                for k in 0..want.len() { expected.push(want.at(k)?.as_str() ?? "") }
+                assert std.text.join(got, "\n") == std.text.join(expected, "\n")
+            }
+        }
+    }
+}
+
+test "a file with no streams has no video" {
+    let info = parse_probe("{}")?
+    assert !info.has_video
+    assert info.duration is .None
+}
+
+test "cover art is not the video" {
+    let info = parse_probe("{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"mjpeg\",\"disposition\":{\"attached_pic\":1}}]}")?
+    assert !info.has_video
+}

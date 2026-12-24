@@ -1,0 +1,605 @@
+/// How the window looks.
+namespace cinch
+
+const LABEL_W: f32 = 116.0
+const ROW_H: f32 = 34.0
+const JOB_H: f32 = 30.0
+
+/// The colours and text styles used all over the window.
+@derive(Copy)
+struct Look {
+    theme: ui.tokens.Theme
+    body: ui.StyleId
+    muted: ui.StyleId
+    small: ui.StyleId
+}
+
+fn look_of(theme: ui.tokens.Theme, mut v: ui.View<Msg>) -> Look {
+    let t = ui.kit.kit_theme(theme)
+    Look {
+        theme
+        body: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text) })
+        muted: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+        small: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    }
+}
+
+/// One line of text, cut short with … when it doesn't fit.
+fn one_line(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) {
+    v.text_box(key, text, .Fill, .Fixed { pt: 18.0 }, style)
+}
+
+/// Text over as many lines as it needs at this width.
+fn paragraph(mut v: ui.View<Msg>, key: str, text: str, width: f32, style: ui.StyleId) {
+    v.text_box(key, text, .Fixed { pt: width }, .Hug, style)
+}
+
+// ---- settings panel
+
+/// One line of the settings panel: a label and, beside it, its control.
+fn form_row(mut v: ui.View<Msg>, key: str, label: str, look: Look, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: ROW_H }, gap: 10.0, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fixed { pt: LABEL_W }, .Hug, look.body)
+        body(mut v)
+    }
+}
+
+/// A drop-down list. Unlike `ui.kit.select`, a long list scrolls.
+fn dropdown(
+    mut v: ui.View<Msg>,
+    key: str,
+    options: [str],
+    selected: u64,
+    menu: Menu,
+    open: Menu,
+    look: Look,
+    pick: u64 -> Msg,
+) {
+    let t = ui.kit.kit_theme(look.theme)
+    v.col(key, ui.Box { h: .Fixed { pt: ROW_H }, gap: 4.0 }) { mut v =>
+        let shown: Option<u64> = if selected < options.len() { .Some(selected) } else { .None }
+        ui.kit.select(mut v, "select", "Choose…", options, shown, false, look.theme, .Toggle { menu }, pick)
+        if menu != open { return }
+        let panel = v.style(ui.Style {
+            pad: ui.Insets.all(4.0)
+            radius: 6.0
+            border_w: 1.0
+            bg: .Some(t.surface)
+            border: .Some(t.subtle.with_alpha(0.35))
+            shadow_blur: 10.0
+            shadow_dy: 4.0
+            shadow_alpha: 0.22
+            overlay: true
+        })
+        let height = std.num.min(options.len().to_f32() * 28.0, 420.0)
+        // Preset names are longer than their button is wide.
+        let w: ui.Sizing = if menu is .Preset { .Fixed { pt: 380.0 } } else { .Fill }
+        v.col("menu", ui.Box { w, style: panel }) { mut v =>
+            v.scroll("items", ui.Box { h: .Fixed { pt: height } }) { mut v =>
+                for i in 0..options.len() {
+                    let on = i == selected
+                    let item = v.style(ui.Style {
+                        font: ui.Font.sized(13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                        pad: ui.Insets.xy(8.0, 5.0)
+                        radius: 4.0
+                        bg: .Some(if on { t.border } else { ui.Color.clear() })
+                        hover_bg: .Some(t.accent.with_alpha(0.18))
+                        color: .Some(t.text)
+                    })
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
+                        v.button_box("item", options[i], .Fill, .Fill, item, pick(i))
+                        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A setting that has no effect right now: what it would be, greyed out.
+fn unavailable(mut v: ui.View<Msg>, key: str, text: str, look: Look) {
+    let t = ui.kit.kit_theme(look.theme)
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 8.0)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.2))
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+        opacity: 0.6
+    })
+    v.text_box(key, text, .Fill, .Fixed { pt: ROW_H }, style)
+    v.describe(ui.DISABLED, "")
+}
+
+fn check(mut v: ui.View<Msg>, key: str, label: str, on: bool, enabled: bool, move msg: Msg, look: Look) {
+    let dim = v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.45 } })
+    v.row(key, ui.Box { h: .Hug, style: dim }) { mut v =>
+        let state = if on && enabled { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked }
+        ui.kit.checkbox(mut v, "box", label, state, move msg, look.theme)
+        if !enabled { v.describe(ui.DISABLED, "") }
+    }
+}
+
+fn video_settings(a: App, mut v: ui.View<Msg>, look: Look) {
+    let o = a.prefs.opts
+    let spec = o.vcodec.spec()
+    let encoding = !(spec.kind is .Remux)
+    let presets = a.presets()
+    let current = a.preset()
+
+    form_row(mut v, "preset", "Preset", look) { mut v =>
+        let names: Vec<str> = ["Custom"]
+        let at: u64 = 0
+        for p in presets {
+            if current is .Some(c) && c.name == p.name { at = names.len() }
+            names.push(if is_builtin(p.name) { p.name.clone() } else { "★ ${p.name}" })
+        }
+        dropdown(mut v, "choice", names, at, .Preset, a.menu, look) { ix => .PickPreset { ix } }
+        ui.kit.button(mut v, "save", "Save…", ui.kit.ButtonStyle {}, look.theme, .AskSavePreset)
+        let saved = current is .Some(c) && a.is_saved(c.name)
+        ui.kit.button(mut v, "delete", "Delete", ui.kit.ButtonStyle { disabled: !saved }, look.theme, .AskDeletePreset)
+    }
+    form_row(mut v, "container", "Container", look) { mut v =>
+        let names: Vec<str> = []
+        let at: u64 = 0
+        for c in CONTAINERS {
+            if c == o.container { at = names.len() }
+            names.push(c.spec().label.clone())
+        }
+        dropdown(mut v, "choice", names, at, .Container, a.menu, look) { ix => .PickContainer { c: CONTAINERS[ix] } }
+    }
+    form_row(mut v, "codec", "Video codec", look) { mut v =>
+        let codecs = a.codecs()
+        let at = codecs.index_of(o.vcodec) ?? codecs.len()
+        let names = codecs.map { c => c.spec().label }
+        dropdown(mut v, "choice", names, at, .Codec, a.menu, look) { ix => .PickCodec { c: codecs[ix] } }
+    }
+    form_row(mut v, "quality", "Quality", look) { mut v =>
+        if !encoding {
+            unavailable(mut v, "none", "Not used when remuxing – video is copied as-is.", look)
+            return
+        }
+        // Half the window, less the panel's edges, the label and the number.
+        let slider_w = v.width() / 2.0 - 44.0 - LABEL_W - 64.0
+        let range = ui.kit.SliderSpec {
+            min: spec.qmin.to_f32()
+            max: spec.qmax.to_f32()
+            step: spec.qstep.to_f32()
+            width: slider_w
+        }
+        ui.kit.slider(mut v, "slider", "Quality", o.quality.to_f32(), range, look.theme) { value => .Quality { value } }
+        let number = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Right), color: .Some(ui.kit.kit_theme(look.theme).text) })
+        v.text_box("number", "${o.quality}", .Fixed { pt: 34.0 }, .Hug, number)
+    }
+    form_row(mut v, "speed", "Speed", look) { mut v =>
+        if encoding {
+            dropdown(mut v, "choice", SPEEDS, o.speed, .Speed, a.menu, look) { speed => .PickSpeed { speed } }
+        } else {
+            unavailable(mut v, "none", SPEEDS[o.speed], look)
+        }
+    }
+    form_row(mut v, "height", "Max resolution", look) { mut v =>
+        if !encoding {
+            unavailable(mut v, "none", HEIGHT_LABELS[0], look)
+        } else if !(spec.dvd is .No) {
+            unavailable(mut v, "none", "Fixed by the DVD standard", look)
+        } else {
+            let at = HEIGHTS.len()
+            for i in 0..HEIGHTS.len() {
+                if HEIGHTS[i] == o.max_height { at = i }
+            }
+            dropdown(mut v, "choice", HEIGHT_LABELS, at, .Height, a.menu, look) { ix => .PickHeight { height: HEIGHTS[ix] } }
+        }
+    }
+}
+
+fn folder_choice(a: App, mut v: ui.View<Msg>, look: Look) {
+    v.row("radio", ui.Box { w: .Fixed { pt: 104.0 } }) { mut v =>
+        ui.kit.radio_row(mut v, "row", "This folder", a.prefs.out_custom, .OutCustom { on: true }, look.theme)
+    }
+    v.field("dir", "Output folder", a.prefs.out_dir, field_spec(mut v, look)) { move text => .OutDir { text } }
+    ui.kit.button(mut v, "browse", "Browse…", ui.kit.ButtonStyle {}, look.theme, .Browse)
+}
+
+fn output_settings(a: App, mut v: ui.View<Msg>, look: Look) {
+    let o = a.prefs.opts
+    let spec = o.vcodec.spec()
+    let encoding = !(spec.kind is .Remux)
+    form_row(mut v, "audio", "Audio", look) { mut v =>
+        let names: Vec<str> = []
+        let at: u64 = 0
+        for m in AUDIO_MODES {
+            if m == o.audio { at = names.len() }
+            names.push(m.label())
+        }
+        dropdown(mut v, "choice", names, at, .Audio, a.menu, look) { ix => .PickAudio { mode: AUDIO_MODES[ix] } }
+    }
+    form_row(mut v, "extras", "", look) { mut v =>
+        check(mut v, "subs", "Keep subtitles", o.subs, true, .Subs, look)
+        check(mut v, "two_pass", "Two-pass encoding", o.two_pass, !(spec.two_pass is .No), .TwoPass, look)
+    }
+    form_row(mut v, "size", "", look) { mut v =>
+        check(mut v, "no_bigger", "Never bigger than the source", o.no_bigger, encoding, .NoBigger, look)
+    }
+    form_row(mut v, "parallel", "Parallel encodes", look) { mut v =>
+        ui.kit.segments(mut v, "count", ["1", "2", "3", "4", "5", "6"], a.prefs.parallel - 1, 240.0, look.theme) { i =>
+            .Parallel { n: i + 1 }
+        }
+    }
+    form_row(mut v, "same", "Save to", look) { mut v =>
+        ui.kit.radio_row(mut v, "radio", "Same folder as the source file", !a.prefs.out_custom, .OutCustom { on: false }, look.theme)
+    }
+    form_row(mut v, "custom", "", look) { mut v => folder_choice(a, mut v, look) }
+    form_row(mut v, "suffix", "Filename suffix", look) { mut v =>
+        v.field("text", "e.g. _encoded (optional)", a.prefs.suffix, field_spec(mut v, look)) { move text => .Suffix { text } }
+    }
+    form_row(mut v, "autostart", "", look) { mut v =>
+        check(mut v, "on", "Start encoding as soon as files are dropped", a.prefs.autostart, true, .Autostart, look)
+    }
+}
+
+fn field_spec(mut v: ui.View<Msg>, look: Look) -> ui.FieldSpec {
+    let t = ui.kit.kit_theme(look.theme)
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 8.0)
+        radius: 6.0
+        border_w: 1.0
+        bg: .Some(t.bg)
+        border: .Some(t.subtle.with_alpha(0.35))
+        color: .Some(t.text)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    ui.FieldSpec { h: .Fixed { pt: ROW_H }, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)), style }
+}
+
+/// Help for whatever control in the settings panel the pointer is over.
+fn hint(mut v: ui.View<Msg>, left: ui.Id, right: ui.Id) -> str {
+    let extras = right.child("extras")
+    if v.hover_within(left.child("speed")) {
+        "Slower makes a smaller file at the same quality. It matters a lot for AV1 and VP9 on the CPU, little for NVENC."
+    } else if v.hover_within(left.child("height")) {
+        "Videos bigger than this are scaled down, going by their short side. Smaller ones are never scaled up."
+    } else if v.hover_within(extras.child("subs")) {
+        "MKV keeps every subtitle track and its fonts. MP4, MOV and WebM keep text subtitles; picture-based ones (DVD, Blu-ray) are dropped."
+    } else if v.hover_within(extras.child("two_pass")) {
+        "Analyses the whole video first, so bits go where they're needed. VP9 and DVD take about twice as long, NVENC only a little longer. SVT-AV1 doesn't have it."
+    } else if v.hover_within(right.child("size").child("no_bigger")) {
+        "Caps the video bitrate at the source's. Without it, well-compressed videos (YouTube AV1 or VP9) can grow several times larger as H.264. Demanding scenes may look slightly softer."
+    } else if v.hover_within(right.child("parallel")) {
+        "How many files to encode at once. For NVENC, 2 or 3 makes the most of the GPU. For AV1 and VP9 on the CPU, use 1 or 2."
+    } else {
+        ""
+    }
+}
+
+fn settings_panel(a: App, mut v: ui.View<Msg>, look: Look) {
+    let t = ui.kit.kit_theme(look.theme)
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.25))
+        pad: ui.Insets.xy(16.0, 12.0)
+    })
+    v.row("settings", ui.Box { style: card, gap: 32.0 }) { mut v =>
+        let left = v.scope_id().child("left")
+        let right = v.scope_id().child("right")
+        let help = hint(mut v, left, right)
+        if help.is_empty() && !(a.prefs.opts.vcodec.spec().kind is .Remux) {
+            help = "Quality – ${a.prefs.opts.vcodec.quality_hint()}"
+        }
+        v.col("left", ui.Box { gap: 4.0 }) { mut v =>
+            video_settings(a, mut v, look)
+            // The space beside the longer right-hand column explains the control under the pointer.
+            let box = v.style(ui.Style { pad: ui.Insets { left: LABEL_W + 10.0, top: 8.0 } })
+            let w = v.width() / 2.0 - 40.0 - LABEL_W - 20.0
+            v.col("help", ui.Box { h: .Fixed { pt: 72.0 }, style: box }) { mut v =>
+                paragraph(mut v, "text", help, w, look.small)
+            }
+        }
+        v.col("right", ui.Box { gap: 4.0 }) { mut v => output_settings(a, mut v, look) }
+    }
+}
+
+// ---- file list
+
+const COLUMNS: [ui.GridTrack; 7] = [
+    .Fr { n: 1.6 },
+    .Fixed { pt: 64.0 },
+    .Fr { n: 1.15 },
+    .Fixed { pt: 150.0 },
+    .Fixed { pt: 60.0 },
+    .Fixed { pt: 60.0 },
+    .Fr { n: 1.0 },
+]
+const HEADINGS: [str; 7] = ["File", "Duration", "Status", "Progress", "Speed", "ETA", "Result"]
+
+fn job_row(a: App, j: Job, mut v: ui.View<Msg>, look: Look) {
+    let t = ui.kit.kit_theme(look.theme)
+    let on = a.selected.contains(j.id)
+    let ink = match j.state {
+        .Done => ui.kit.kit_status_color(look.theme, .Ok)
+        .Failed => ui.kit.kit_status_color(look.theme, .Danger)
+        _ => t.text
+    }
+    let row = v.style(ui.Style {
+        bg: .Some(if on { t.accent.with_alpha(0.20) } else { ui.Color.clear() })
+        hover_bg: .Some(if on { t.accent.with_alpha(0.26) } else { t.subtle.with_alpha(0.10) })
+        radius: 4.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let tinted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(ink) })
+    let cell = ui.Box { h: .Fixed { pt: JOB_H }, align: .Center }
+    v.stack_at("job", j.id, ui.Box { h: .Fixed { pt: JOB_H }, style: row }) { mut v =>
+        v.grid("cells", ui.Box { h: .Fill, gap: 12.0 }, COLUMNS) { mut v =>
+            v.row("file", cell) { mut v => one_line(mut v, "t", name_of(j.src), look.body) }
+            let duration = if j.info is .Some(i) && i.duration is .Some(d) { fmt_time(d) } else { "" }
+            v.row("duration", cell) { mut v => one_line(mut v, "t", duration, look.muted) }
+            v.row("status", cell) { mut v => one_line(mut v, "t", j.status(), tinted) }
+            v.row("progress", ui.Box { gap: 8.0, ..cell }) { mut v =>
+                if j.state is .Running | .Done {
+                    ui.kit.progress_bar(mut v, "bar", j.progress.to_f32(), 100.0, look.theme)
+                    one_line(mut v, "t", fmt_percent(j.progress), look.muted)
+                }
+            }
+            v.row("speed", cell) { mut v =>
+                one_line(mut v, "t", if j.state is .Running { j.speed } else { "" }, look.muted)
+            }
+            let eta = match j.state {
+                .Running => if j.eta is .Some(s) { fmt_time(s) } else { "–" }
+                .Done => if j.elapsed is .Some(s) { fmt_time(s) } else { "" }
+                _ => ""
+            }
+            v.row("eta", cell) { mut v => one_line(mut v, "t", eta, look.muted) }
+            v.row("result", cell) { mut v => one_line(mut v, "t", j.message, tinted) }
+        }
+    }
+    let id = j.id
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { clicks, .. } => .Send(.Row { id, clicks, mods: ev.mods })
+            _ => .Pass
+        }
+    }
+}
+
+fn file_list(a: App, mut v: ui.View<Msg>, look: Look) {
+    let t = ui.kit.kit_theme(look.theme)
+    let frame = v.style(ui.Style {
+        bg: .Some(t.surface)
+        radius: 8.0
+        border_w: if a.dragging { 2.0 } else { 1.0 }
+        border: .Some(if a.dragging { t.accent } else { t.subtle.with_alpha(0.25) })
+        pad: ui.Insets.all(6.0)
+        clip_children: true
+    })
+    v.col("files", ui.Box { h: .Fill, style: frame }) { mut v =>
+        if a.queue.jobs.is_empty() {
+            drop_area(a, mut v, look)
+            return
+        }
+        let head = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+        v.stack("head", ui.Box { h: .Fixed { pt: 26.0 }, style: head }) { mut v =>
+            v.grid("cells", ui.Box { h: .Fill, gap: 12.0 }, COLUMNS) { mut v =>
+                for i in 0..HEADINGS.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+                        one_line(mut v, "t", HEADINGS[i], look.small)
+                    }
+                }
+            }
+        }
+        ui.kit.divider_h(mut v, "line", look.theme)
+        v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+            for j in a.queue.jobs { job_row(a, j, mut v, look) }
+        }
+    }
+}
+
+fn drop_area(a: App, mut v: ui.View<Msg>, look: Look) {
+    let t = ui.kit.kit_theme(look.theme)
+    let big = v.style(ui.Style { font: ui.Font.aligned(20.0, ui.FACE_SEMIBOLD, .Center), color: .Some(if a.dragging { t.accent } else { t.text }) })
+    let quiet = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(t.muted) })
+    v.col("empty", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        v.text("title", if a.dragging { "Drop to add" } else { "Drop video files or folders here" }, big)
+        v.text("more", "or use Add files… below", quiet)
+    }
+}
+
+/// What can be done with the selected files. The original has these in a right-click menu, but
+/// Blood UI only hears the left button on Linux.
+fn selection_bar(a: App, mut v: ui.View<Msg>, look: Look) {
+    let .Some(first) = a.picked() else { return }
+    let finished = false
+    let waiting = false
+    for j in a.queue.jobs {
+        if !a.selected.contains(j.id) { continue }
+        if j.is_finished() { finished = true } else { waiting = true }
+    }
+    let n = a.selected.len()
+    let small = ui.kit.ButtonStyle { size: .Sm }
+    v.row("selection", ui.Box { h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center }) { mut v =>
+        let about = if n > 1 {
+            "$n files selected"
+        } else if first.state is .Queued | .Cancelled {
+            first.src.clone()
+        } else {
+            "${first.src}  →  ${first.dst}"
+        }
+        one_line(mut v, "about", about, look.small)
+        if first.state is .Done {
+            ui.kit.button(mut v, "play", "Play output", small, look.theme, .PlayOutput)
+            ui.kit.button(mut v, "output", "Output folder", small, look.theme, .OpenOutput)
+        }
+        ui.kit.button(mut v, "source", "Source folder", small, look.theme, .OpenSource)
+        ui.kit.button(mut v, "log", "Show log", small, look.theme, .ShowLog)
+        if finished { ui.kit.button(mut v, "requeue", "Re-queue", small, look.theme, .Requeue) }
+        if waiting { ui.kit.button(mut v, "cancel", "Cancel", small, look.theme, .CancelSelected) }
+        ui.kit.button(mut v, "remove", "Remove", small, look.theme, .RemoveSelected)
+    }
+}
+
+fn button_bar(a: App, mut v: ui.View<Msg>, look: Look) {
+    let c = a.queue.counts()
+    v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        ui.kit.button(mut v, "files", "Add files…", ui.kit.ButtonStyle {}, look.theme, .AddFiles)
+        ui.kit.button(mut v, "folder", "Add folder…", ui.kit.ButtonStyle {}, look.theme, .AddFolder)
+        v.space()
+        let none = c.done + c.failed + c.cancelled == 0
+        ui.kit.button(mut v, "clear", "Clear finished", ui.kit.ButtonStyle { disabled: none }, look.theme, .ClearFinished)
+        ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { disabled: c.active == 0 }, look.theme, .Stop)
+        let idle = c.active > 0 || c.queued == 0
+        ui.kit.button(mut v, "start", "Start encoding", ui.kit.ButtonStyle { kind: .Primary, disabled: idle }, look.theme, .Start)
+    }
+}
+
+// ---- status bar
+
+fn gauge(mut v: ui.View<Msg>, key: str, label: str, fraction: f64, look: Look) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.text("name", label, look.small)
+        ui.kit.meter(mut v, "bar", fraction.to_f32(), 0.85, 0.97, 44.0, look.theme)
+        v.text_box("value", fmt_percent(fraction), .Fixed { pt: 34.0 }, .Hug, look.small)
+    }
+}
+
+fn status_bar(a: App, mut v: ui.View<Msg>, look: Look) {
+    let u = a.usage
+    v.row("status", ui.Box { h: .Fixed { pt: 20.0 }, gap: 18.0, align: .Center }) { mut v =>
+        let meters = v.scope_id().child("meters")
+        // Hovering over the gauges spells them out.
+        let detail = ""
+        if v.hover_within(meters.child("cpu")) {
+            detail = "${u.threads} CPU threads"
+        } else if v.hover_within(meters.child("ram")) {
+            detail = "Memory: ${fmt_size(u.mem_used)} of ${fmt_size(u.mem_total)} in use"
+        } else if v.hover_within(meters.child("gpu")) && u.gpu is .Some(g) {
+            detail = g.describe(u.gpu_count)
+        }
+        one_line(mut v, "text", if detail.is_empty() { a.summary() } else { detail }, look.small)
+        if detail.is_empty() && !a.flash.is_empty() { v.text("flash", a.flash, look.body) }
+        v.row("meters", ui.Box { w: .Hug, gap: 14.0, align: .Center }) { mut v =>
+            if u.cpu is .Some(cpu) { gauge(mut v, "cpu", "CPU", cpu, look) }
+            if u.mem_total > 0.0 { gauge(mut v, "ram", "RAM", u.mem_used / u.mem_total, look) }
+            if u.gpu is .Some(g) { gauge(mut v, "gpu", "GPU", g.busy / 100.0, look) }
+        }
+    }
+}
+
+// ---- dialogs
+
+/// The buttons at the bottom of a dialog; without `yes` there is only one, to close it.
+fn dialog_buttons(mut v: ui.View<Msg>, yes: str, danger: bool, no: str, look: Look) {
+    v.row("answers", ui.Box { gap: 8.0 }) { mut v =>
+        v.space()
+        let kind = if yes.is_empty() { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+        ui.kit.button(mut v, "no", no, ui.kit.ButtonStyle { kind }, look.theme, .CloseDialog)
+        if yes.is_empty() { return }
+        let kind = if danger { ui.kit.ButtonKind.Danger } else { ui.kit.ButtonKind.Primary }
+        ui.kit.button(mut v, "yes", yes, ui.kit.ButtonStyle { kind }, look.theme, .Accept)
+    }
+}
+
+/// The text field of the Save preset dialog, inside the boxes `ui.kit.dialog` puts around it.
+pub fn preset_name_field() -> ui.Id {
+    let id = ui.Id.root()
+    for part in ["root", "save", "center", "middle", "panel", "name"] { id = id.child(part) }
+    id
+}
+
+fn dialogs(a: App, mut v: ui.View<Msg>, look: Look) {
+    let w: f32 = 378.0
+    match a.dialog {
+        .None => {}
+        .Notice { title, text } => ui.kit.dialog(mut v, "notice", true, title, look.theme, .CloseDialog) { mut v =>
+            v.key(.Enter, ui.Mods {}, .CloseDialog)
+            paragraph(mut v, "text", text, w, look.body)
+            dialog_buttons(mut v, "", false, "OK", look)
+        }
+        .SavePreset => ui.kit.dialog(mut v, "save", true, "Save preset", look.theme, .CloseDialog) { mut v =>
+            v.key(.Enter, ui.Mods {}, .Accept)
+            v.field("name", "Preset name", a.draft, field_spec(mut v, look)) { move text => .PresetName { text } }
+            dialog_buttons(mut v, "Save", false, "Cancel", look)
+        }
+        .ReplacePreset { name } => ui.kit.dialog(mut v, "replace", true, "Replace preset", look.theme, .CloseDialog) { mut v =>
+            paragraph(mut v, "text", "Replace the preset “$name” with the current settings?", w, look.body)
+            dialog_buttons(mut v, "Replace", false, "Cancel", look)
+        }
+        .DeletePreset { name } => ui.kit.dialog(mut v, "delete", true, "Delete preset", look.theme, .CloseDialog) { mut v =>
+            paragraph(mut v, "text", "Delete the preset “$name”?", w, look.body)
+            dialog_buttons(mut v, "Delete", true, "Cancel", look)
+        }
+        .Quit { busy } => ui.kit.dialog(mut v, "quit", true, "Quit Cinch", look.theme, .CloseDialog) { mut v =>
+            let files = if busy == 1 { "1 file is" } else { "$busy files are" }
+            paragraph(mut v, "text", "$files still encoding. Stop and quit?", w, look.body)
+            dialog_buttons(mut v, "Stop and quit", true, "Keep encoding", look)
+        }
+        .Log { id } => log_view(a, id, mut v, look)
+    }
+}
+
+fn log_view(a: App, id: u64, mut v: ui.View<Msg>, look: Look) {
+    let .Some(at) = a.queue.find(id) else { return }
+    let t = ui.kit.kit_theme(look.theme)
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.36)), pad: ui.Insets.all(36.0) })
+    let vp = v.vp()
+    v.col("log", ui.Box { h: .Fill, style: scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseDialog)
+        let panel = v.style(ui.Style {
+            bg: .Some(t.surface)
+            radius: 8.0
+            border_w: 1.0
+            border: .Some(t.subtle.with_alpha(0.35))
+            pad: ui.Insets.all(16.0)
+            overlay: true
+        })
+        let job = a.queue.jobs[at].clone()
+        v.col("panel", ui.Box { h: .Fill, gap: 10.0, style: panel }) { mut v =>
+            v.describe_dialog()
+            let heading = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+            v.text_box("title", "Log – ${name_of(job.src)}", .Fill, .Fixed { pt: 22.0 }, heading)
+            let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+            let ink = v.style(ui.Style { font: mono, color: .Some(t.text) })
+            let well = v.style(ui.Style { bg: .Some(t.bg), radius: 6.0, pad: ui.Insets.all(10.0), clip_children: true })
+            v.col("well", ui.Box { h: .Fill, style: well }) { mut v =>
+                v.scroll("lines", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                    if job.log.is_empty() { v.text("none", "(no output yet)", ink) }
+                    for i in 0..job.log.len() {
+                        v.row_ix(i, ui.Box {}) { mut v => paragraph(mut v, "line", job.log[i], vp.w - 140.0, ink) }
+                    }
+                }
+            }
+            dialog_buttons(mut v, "", false, "Close", look)
+        }
+    }
+}
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let t = ui.kit.kit_theme(a.theme)
+    let look = look_of(a.theme, mut v)
+    let page = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(12.0) })
+    v.stack("root", ui.Box.fill()) { mut v =>
+        if a.menu != .None {
+            // Behind the open list and in front of the rest: clicking anywhere closes it.
+            let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+            v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v =>
+                v.rect("backdrop", ui.Box { h: .Fill })
+                v.on_click(.Toggle { menu: a.menu })
+                v.decorative()
+                v.key(.Escape, ui.Mods {}, .Toggle { menu: a.menu })
+            }
+        } else if a.dialog is .None {
+            v.key(.Delete, ui.Mods {}, .RemoveSelected)
+            v.key(.Escape, ui.Mods {}, .Deselect)
+            v.key(.Char { ch: 'a' }, ui.Mods { ctrl: true }, .SelectAll)
+        }
+        v.col("page", ui.Box { h: .Fill, gap: 10.0, style: page }) { mut v =>
+            settings_panel(a, mut v, look)
+            file_list(a, mut v, look)
+            selection_bar(a, mut v, look)
+            button_bar(a, mut v, look)
+            status_bar(a, mut v, look)
+        }
+        dialogs(a, mut v, look)
+    }
+}

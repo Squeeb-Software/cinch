@@ -1,0 +1,397 @@
+/// One file in the queue: probing it, encoding it, and falling back to a more compatible way of
+/// decoding when the GPU can't. A job never touches a process itself. It asks for one through
+/// `Effect` and is told what the process printed, so all of this can be tested without ffmpeg.
+namespace cinch
+
+@derive(Copy, Eq, Show)
+pub enum JobState { Queued, Probing, Running, Done, Failed, Cancelled }
+
+/// Something for the window to do on a job's behalf.
+pub enum Effect {
+    Start { id: u64, argv: Vec<str> }
+    Kill { id: u64 }
+}
+
+const NANOS: f64 = 1.0e9
+/// A GPU-decoding encode that makes no progress for this long is stopped and retried in the next
+/// mode. CPU encoders are slow and look far ahead, so they get longer.
+const STALL_SECONDS: u64 = 60
+const STALL_SECONDS_CPU_ENCODER: u64 = 600
+const LOG_LIMIT: u64 = 400
+const LOG_KEEP: u64 = 300
+
+pub struct Job {
+    pub id: u64
+    pub src: str
+    pub dst: str = ""
+    pub state: JobState = .Queued
+    pub info: Option<MediaInfo> = .None
+    pub opts: Opts = Opts {}
+    /// 0 to 1.
+    pub progress: f64 = 0.0
+    pub speed: str = ""
+    /// Seconds left.
+    pub eta: Option<f64> = .None
+    /// Seconds the finished encode took.
+    pub elapsed: Option<f64> = .None
+    /// The result, or what went wrong.
+    pub message: str = ""
+    pub log: Vec<str> = []
+    pub strategy: Strategy = .Cpu
+    pub pass: Pass = .Single
+    priv strategies: Vec<Strategy> = []
+    priv passdir: str = ""
+    priv started_at: u64 = 0
+    priv out: Vec<u8> = []
+    priv err: Vec<u8> = []
+    priv last_advance: u64 = 0
+    priv last_out_time: i64 = -1
+    priv hw_decode_failed: bool = false
+}
+
+/// What the jobs of a queue share.
+pub struct Shared {
+    pub effects: Vec<Effect> = []
+    /// Source codecs this GPU turned out not to decode, so later files go straight to the CPU.
+    pub no_hw_decode: Vec<str> = []
+    pub now: u64 = 0
+    pub temp_dir: str = "/tmp"
+}
+
+pub fn Job.new(id: u64, src: str) -> Job { Job { id, src: src.clone() } }
+
+pub fn Job.is_active(j: Job) -> bool { j.state is .Probing | .Running }
+
+pub fn Job.is_finished(j: Job) -> bool { j.state is .Done | .Failed | .Cancelled }
+
+fn Job.part(j: Job) -> str { "${j.dst}.part" }
+
+fn is_note(line: str) -> bool { line.starts_with("$ ") || line.starts_with("-- ") }
+
+pub fn Job.start(mut j: Job, dst: str, opts: Opts, mut sh: Shared) {
+    j.dst = dst.clone()
+    j.opts = opts
+    j.state = .Probing
+    j.progress = 0.0
+    j.log = []
+    j.message = ""
+    j.started_at = sh.now
+    j.out = []
+    j.err = []
+    let argv: Vec<str> = []
+    add(mut argv, ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+    option(mut argv, "-i", j.src)
+    sh.effects.push(.Start { id: j.id, argv })
+}
+
+/// Hands the job what its process printed or that it ended.
+pub fn Job.hear(mut j: Job, news: ProcNews, mut sh: Shared) needs { std.sys.Fs } {
+    match news {
+        .Out { bytes } => {
+            j.out.push_bytes(bytes)
+            if j.state is .Running { j.read_progress(sh.now) }
+        }
+        .Err { bytes } => {
+            j.err.push_bytes(bytes)
+            if j.state is .Running { j.read_errors(false) }
+        }
+        .Exit { code } => match j.state {
+            .Probing => j.probe_done(code, mut sh)
+            .Running => j.encode_done(code, mut sh)
+            _ => {}
+        }
+    }
+}
+
+/// The process couldn't be started at all.
+pub fn Job.not_started(mut j: Job) needs { std.sys.Fs } {
+    j.fail_with("Could not start ffmpeg/ffprobe – is it installed?")
+}
+
+fn Job.probe_done(mut j: Job, code: i64, mut sh: Shared) needs { std.sys.Fs } {
+    let err = std.text.from_utf8_lossy(j.err)
+    let json = std.text.from_utf8_lossy(j.out)
+    let info = parse_probe(json) catch { std.json.Bad { .. } => MediaInfo {} }
+    if code != 0 || !info.has_video {
+        let reason = last_line(err)
+        if !reason.is_empty() { j.log.push(err.trim().clone()) }
+        j.fail_with(if reason.is_empty() { "Not a readable video file" } else { reason })
+        return
+    }
+    let problem = incompatibility(info, j.opts)
+    j.strategies = strategies_for(info, j.opts, sh.no_hw_decode)
+    j.info = .Some(info)
+    if problem is .Some(why) {
+        j.fail_with(why)
+        return
+    }
+    j.next_strategy(mut sh)
+}
+
+fn Job.next_strategy(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
+    j.strategy = j.strategies.remove(0) ?? Strategy.Cpu
+    j.pass = if j.opts.uses_passes() { .First } else { .Single }
+    j.run_pass(mut sh)
+}
+
+fn Job.run_pass(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
+    j.state = .Running
+    j.progress = if j.pass is .Second { 0.5 } else { 0.0 }
+    j.out = []
+    j.err = []
+    j.last_advance = sh.now
+    j.last_out_time = -1
+    j.hw_decode_failed = false
+    let passlog = ""
+    if !(j.pass is .Single) {
+        if j.passdir.is_empty() {
+            j.passdir = make_temp_dir(sh.temp_dir, "cinch-2pass-", sh.now) catch {
+                std.sys.IoError { kind, .. } => {
+                    j.fail_with("Can't create a folder for two-pass statistics: ${io_reason(kind)}")
+                    return
+                }
+            }
+        }
+        passlog = std.path.join(j.passdir, "pass")
+        j.log.push("-- two-pass encode: pass ${if j.pass is .First { "1" } else { "2" }} of 2 --")
+    }
+    let .Some(info) = j.info else { return }
+    let args = ffmpeg_args(j.src, j.part(), info, j.opts, j.strategy, j.pass, passlog)
+    j.log.push("$$ ffmpeg ${std.text.join(args, " ")}")
+    // SVT-AV1 prints a page of settings unless told to report errors only.
+    let argv: Vec<str> = []
+    add(mut argv, ["env", "SVT_LOG=1", "ffmpeg"])
+    argv.append_move(args)
+    sh.effects.push(.Start { id: j.id, argv })
+}
+
+/// Call now and then: gives up on a GPU decode that has hung.
+pub fn Job.check_stall(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
+    if !(j.state is .Running) || !j.strategy.uses_gpu_decode() { return }
+    let limit = if j.opts.vcodec.spec().kind is .Cpu { STALL_SECONDS_CPU_ENCODER } else { STALL_SECONDS }
+    if sh.now - j.last_advance <= limit * 1_000_000_000 { return }
+    j.log.push("-- no progress for ${limit}s in '${j.strategy.id()}' mode, giving up on it --")
+    sh.effects.push(.Kill { id: j.id })
+    j.encode_done(-1, mut sh)
+}
+
+/// Takes the complete lines off the front of `bytes`; an unfinished last line stays, unless `all`.
+fn take_lines(mut bytes: Vec<u8>, all: bool) -> Vec<str> {
+    let cut = bytes.len()
+    if !all {
+        while cut > 0 && bytes[cut - 1] != '\n' { cut -= 1 }
+    }
+    if cut == 0 { return [] }
+    let text = std.text.from_utf8_lossy(bytes[0..cut])
+    bytes = bytes.slice(cut, bytes.len())
+    text.lines()
+}
+
+fn Job.read_errors(mut j: Job, all: bool) {
+    let took = take_lines(mut j.err, all)
+    for raw in took {
+        for sign in [
+            "doesn't support hardware accelerated",
+            "Hardware is lacking",
+            "hwaccel initialisation returned error",
+        ] {
+            if raw.contains(sign) { j.hw_decode_failed = true }
+        }
+        let line = raw.trim_end().clone()
+        // ffmpeg can repeat one complaint for every frame.
+        let repeated = j.log.len() > 0 && j.log[j.log.len() - 1] == line
+        if !line.is_empty() && !repeated { j.log.push(line) }
+    }
+    if j.log.len() > LOG_LIMIT { j.trim_log() }
+}
+
+/// Drops the oldest ffmpeg output but keeps our own `$ …` and `-- …` notes.
+fn Job.trim_log(mut j: Job) {
+    let excess = j.log.len() - LOG_KEEP
+    let kept: Vec<str> = []
+    for line in j.log {
+        if excess > 0 && !is_note(line) { excess -= 1 } else { kept.push(line.clone()) }
+    }
+    j.log = kept
+}
+
+fn Job.read_progress(mut j: Job, now: u64) {
+    let duration = if j.info is .Some(i) { i.duration ?? 0.0 } else { 0.0 }
+    let two = !(j.pass is .Single)
+    let lines = take_lines(mut j.out, false)
+    for line in lines {
+        let eq = line.find("=") catch { std.NotFound {} => continue }
+        let value = line[eq + 1..].trim()
+        match line[0..eq].trim() {
+            "out_time_us" => {
+                let t = std.num.parse_i64(value) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+                if t > j.last_out_time {
+                    j.last_out_time = t
+                    j.last_advance = now
+                }
+                if duration > 0.0 {
+                    let done = std.num.clamp(t.to_f64() / 1.0e6 / duration, 0.0, 1.0)
+                    // Two passes each take half of the bar.
+                    j.progress = match j.pass {
+                        .Single => done
+                        .First => done / 2.0
+                        .Second => (1.0 + done) / 2.0
+                    }
+                }
+            }
+            "speed" => {
+                if value.is_empty() || value == "N/A" { continue }
+                j.speed = value.clone()
+                let x = std.num.parse_f64(value.replace("x", "").trim()) catch { std.Malformed { .. } => continue }
+                if x > 0.0 && duration > 0.0 {
+                    let left = (1.0 - j.progress) * (if two { 2.0 } else { 1.0 })
+                    j.eta = .Some(duration * left / x)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn Job.encode_done(mut j: Job, code: i64, mut sh: Shared) needs { std.sys.Fs } {
+    j.read_errors(true)
+    if code == 0 && j.pass is .First {
+        j.pass = .Second
+        j.run_pass(mut sh)
+        return
+    }
+    if code == 0 && file_size(j.part()) > 0 {
+        std.sys.Fs.rename(j.part(), j.dst) catch {
+            std.sys.IoError { kind, .. } => {
+                j.fail_with("Can't save ${name_of(j.dst)}: ${io_reason(kind)}")
+                return
+            }
+        }
+        j.remove_passdir()
+        j.state = .Done
+        j.progress = 1.0
+        j.elapsed = .Some((sh.now - j.started_at).to_f64() / NANOS)
+        let size = file_size(j.dst).to_f64()
+        let was = file_size(j.src).to_f64()
+        if was > 0.0 { j.message = "${fmt_size(size)} (${fmt_percent(size / was)} of original)" }
+        return
+    }
+    j.remove_leftovers()
+    let mode = j.strategy
+    if mode.uses_gpu_decode() && j.hw_decode_failed {
+        let codec = if j.info is .Some(i) { i.vcodec.clone() } else { "" }
+        if !sh.no_hw_decode.contains(codec) { sh.no_hw_decode.push(codec.clone()) }
+        j.strategies = j.strategies.filter { s => !s.uses_gpu_decode() }
+        j.log.push("-- this GPU can't decode $codec; decoding on the CPU instead --")
+    }
+    if j.strategies.len() > 0 {
+        j.log.push("-- '${mode.id()}' mode failed, retrying with a more compatible mode --")
+        j.next_strategy(mut sh)
+        return
+    }
+    let reason = "ffmpeg exited with code $code"
+    for line in j.log {
+        if !is_note(line) { reason = line.clone() }
+    }
+    j.fail_with(reason)
+}
+
+fn Job.fail_with(mut j: Job, why: str) needs { std.sys.Fs } {
+    j.state = .Failed
+    j.message = why.clone()
+    j.remove_leftovers()
+}
+
+pub fn Job.cancel(mut j: Job, mut sh: Shared) needs { std.sys.Fs } {
+    if j.is_active() {
+        sh.effects.push(.Kill { id: j.id })
+        j.message = ""
+        j.state = .Cancelled
+        j.remove_leftovers()
+    } else if j.state is .Queued {
+        j.state = .Cancelled
+    }
+}
+
+/// Removes the unfinished output and the two-pass statistics.
+pub fn Job.remove_leftovers(mut j: Job) needs { std.sys.Fs } {
+    j.remove_passdir()
+    if !j.dst.is_empty() { std.sys.Fs.remove(j.part()) catch { std.sys.IoError { .. } => {} } }
+}
+
+fn Job.remove_passdir(mut j: Job) needs { std.sys.Fs } {
+    if j.passdir.is_empty() { return }
+    std.sys.Fs.remove_tree(j.passdir) catch { std.sys.IoError { .. } => {} }
+    j.passdir = ""
+}
+
+/// Puts a finished job back in the queue.
+pub fn Job.reset(mut j: Job) {
+    j.state = .Queued
+    j.progress = 0.0
+    j.message = ""
+    j.speed = ""
+    j.eta = .None
+}
+
+pub fn Job.status(j: Job) -> str {
+    match j.state {
+        .Queued => "Queued"
+        .Probing => "Probing…"
+        .Done => "Done"
+        .Failed => "Failed"
+        .Cancelled => "Cancelled"
+        .Running => {
+            let pass = match j.pass {
+                .Single => ""
+                .First => " · pass 1/2"
+                .Second => " · pass 2/2"
+            }
+            "Encoding${j.strategy.label(j.opts.vcodec)}$pass"
+        }
+    }
+}
+
+/// 0 for a file that isn't there.
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return 0 }
+    st.len
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+/// Makes a new private folder in `base` with a name nothing else uses.
+fn make_temp_dir(base: str, prefix: str, seed: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = seed
+    loop {
+        let dir = std.path.join(base, "$prefix$n")
+        std.sys.Fs.create_dir_mode(dir, 448) catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                n += 1
+                continue
+            }
+            _ => ?
+        }
+        return dir
+    }
+}
+
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or folder"
+        .Denied => "permission denied"
+        .Exists => "something else has that name"
+        .NotDir => "part of the path isn't a folder"
+        .IsDir => "it's a folder"
+        .Other { code } => "system error $code"
+        _ => "input/output error"
+    }
+}

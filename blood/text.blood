@@ -1,0 +1,56 @@
+/// Text for people: times, sizes and file names.
+namespace cinch
+
+/// `1:02:03`, or `2:03` under an hour.
+pub fn fmt_time(seconds: f64) -> str {
+    if !(seconds >= 0.0) { return "–" }
+    let total = seconds.to_u64()
+    let s = ""
+    let h = total / 3600
+    let m = total % 3600 / 60
+    if h > 0 {
+        s.push("$h:")
+        std.text.push_u64_pad_start(mut s, m, 2, std.text.Char('0'))
+    } else {
+        s.push("$m")
+    }
+    s.push(":")
+    std.text.push_u64_pad_start(mut s, total % 60, 2, std.text.Char('0'))
+    s
+}
+
+pub fn fmt_size(bytes: f64) -> str {
+    let n = bytes
+    if n < 1024.0 { return "${std.text.fmt_f64_fixed_ties_even(n, 0)} B" }
+    for unit in ["KB", "MB", "GB"] {
+        n /= 1024.0
+        if n < 1024.0 { return "${std.text.fmt_f64_fixed_ties_even(n, 1)} $unit" }
+    }
+    "${std.text.fmt_f64_fixed_ties_even(n / 1024.0, 1)} TB"
+}
+
+/// A fraction as a whole percentage.
+pub fn fmt_percent(fraction: f64) -> str {
+    "${std.text.fmt_f64_fixed_ties_even(fraction * 100.0, 0)}%"
+}
+
+pub fn name_of(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+pub fn folder_of(path: str) -> str { std.path.parent(path) ?? "." }
+
+/// The file name without its last extension.
+pub fn stem_of(path: str) -> str {
+    let name = name_of(path)
+    let dot = name.rfind(".") ?? 0
+    if dot == 0 { name.clone() } else { name[0..dot].clone() }
+}
+
+/// The last line of `text` that isn't blank.
+pub fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() { last = t }
+    }
+    last
+}
